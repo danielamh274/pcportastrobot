@@ -1,0 +1,581 @@
+From 40df5b7cd55d9927e169b46bb3263bf80a5ab4cf Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 19:26:39 -0300
+Subject: [PATCH] Add KYTY_ASYNC_UPLOAD_TUNING and per-dependency submit-wait
+ attribution
+
+---
+ CMakeLists.txt                                |   6 +
+ src/graphics/host_gpu/queueSubmission.cpp     |  84 ++++++++++---
+ src/graphics/host_gpu/queueSubmission.h       |  15 +++
+ .../host_gpu/renderer/cache/uploadDma.cpp     |  37 +++++-
+ .../host_gpu/renderer/cache/uploadDma.h       |   5 +
+ .../host_gpu/renderer/image/stagingCopier.cpp |   3 +
+ .../host_gpu/renderer/image/stagingCopier.h   |   3 +
+ src/graphics/host_gpu/submitWaitStats.h       |  97 ++++++++++++++
+ tests/SubmitWaitTests.cpp                     | 118 ++++++++++++++++++
+ 9 files changed, 347 insertions(+), 21 deletions(-)
+ create mode 100644 src/graphics/host_gpu/submitWaitStats.h
+ create mode 100644 tests/SubmitWaitTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..1d5c0c0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -837,6 +837,10 @@ target_include_directories(shader_code_snapshot_tests PRIVATE ${inc_headers})
+ add_executable(vram_budget_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VramBudgetTests.cpp")
+ target_include_directories(vram_budget_tests PRIVATE "${KYTY_SOURCE_DIR}")
+ 
++# KYTY_ASYNC_UPLOAD_TUNING: submit-wait attribution and urgent UploadDma batch splitting.
++add_executable(submit_wait_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SubmitWaitTests.cpp")
++target_include_directories(submit_wait_tests PRIVATE "${KYTY_SOURCE_DIR}")
++
+ # Device-capability choices for AMD, Intel and older NVIDIA GPUs (graphics/host_gpu/deviceCompat.h).
+ add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCompatTests.cpp")
+ target_link_libraries(device_compat_tests Vulkan::Headers)
+@@ -1344,6 +1348,7 @@ if(BUILD_TESTING)
+ 		ENVIRONMENT "KYTY_PIPELINE_PREFETCH=1;KYTY_DRAW_RUN=exit;KYTY_PIPELINE_COLD_SALT=128"
+ 		TIMEOUT 180)
+ 	add_test(NAME vram_budget COMMAND $<TARGET_FILE:vram_budget_tests>)
++	add_test(NAME submit_wait COMMAND $<TARGET_FILE:submit_wait_tests>)
+ 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
+ 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
+ 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
+@@ -2477,6 +2482,7 @@ if(BUILD_TESTING)
+ 		pipeline_snapshot_tests
+ 		pipeline_list_tests
+ 		vram_budget_tests
++		submit_wait_tests
+ 		device_compat_tests
+ 		shader_precompile_tests
+ 		shader_vertex_metadata_tests
+diff --git a/src/graphics/host_gpu/queueSubmission.cpp b/src/graphics/host_gpu/queueSubmission.cpp
+index 48fe3a9..259cfc9 100644
+--- a/src/graphics/host_gpu/queueSubmission.cpp
++++ b/src/graphics/host_gpu/queueSubmission.cpp
+@@ -2,12 +2,23 @@
+ 
+ #include "common/cpuPlacement.h"
+ #include "common/hangWatchdog.h"
++#include "common/liveSwitch.h"
+ #include "common/profiler.h"
+ #include "common/threads.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/drawPrep/cpGaps.h"
+ #include "graphics/host_gpu/watchdogSubmit.h"
+ 
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+@@ -44,39 +55,53 @@ uint64_t SteadyNs() {
+ 	                                 .count());
+ }
+ 
+-// Host dependency waits since the last log line, which follows a wait at most once a minute.
+-std::atomic<uint64_t> g_host_waits {0};
+-std::atomic<uint64_t> g_host_wait_ns {0};
+-std::atomic<uint64_t> g_host_wait_max_ns {0};
++// KYTY_ASYNC_UPLOAD_TUNING=0|1|2|3 (live, default 0: off): bit 0 raises StagingCopier/UploadDma
++// worker priority to match QueueSubmissionBroker; bit 1 splits UploadDma batches at the urgent
++// value QueueSubmissionBroker is waiting on.
++static Live::Switch g_async_upload_tuning("KYTY_ASYNC_UPLOAD_TUNING", [](const char* value) -> int64_t {
++	return value != nullptr ? std::clamp<int64_t>(std::strtoll(value, nullptr, 10), 0, 3) : 0;
++});
++
++// Host dependency waits since the last log line, which follows a wait at most once per interval.
++SubmitWaitTracker     g_host_wait_tracker;
+ std::atomic<uint64_t> g_host_wait_report_ns {0};
+ 
++uint64_t SubmitWaitReportIntervalNs() {
++	static const uint64_t interval_ns = [] {
++		const auto* value = std::getenv("KYTY_SUBMIT_WAIT_LOG_INTERVAL_S");
++		const auto  sec   = value != nullptr ? std::strtoull(value, nullptr, 10) : 60ull;
++		const auto  clamped = sec == 0 ? 60ull : std::clamp<uint64_t>(sec, 5ull, 3600ull);
++		return clamped * 1'000'000'000ull;
++	}();
++	return interval_ns;
++}
++
+ void NoteHostWait(uint64_t start_ns) {
+ 	const auto now  = SteadyNs();
+ 	const auto wait = now - start_ns;
+-	g_host_waits.fetch_add(1, std::memory_order_relaxed);
+-	g_host_wait_ns.fetch_add(wait, std::memory_order_relaxed);
+-	auto max = g_host_wait_max_ns.load(std::memory_order_relaxed);
+-	while (wait > max && !g_host_wait_max_ns.compare_exchange_weak(max, wait,
+-	                                                               std::memory_order_relaxed)) {
+-	}
++	g_host_wait_tracker.RecordBatch(wait);
+ 	auto last = g_host_wait_report_ns.load(std::memory_order_relaxed);
+ 	if (last == 0) {
+ 		g_host_wait_report_ns.compare_exchange_strong(last, now, std::memory_order_relaxed);
+ 		return;
+ 	}
+-	constexpr uint64_t Interval = 60'000'000'000ull;
+-	if (now - last < Interval ||
++	if (now - last < SubmitWaitReportIntervalNs() ||
+ 	    !g_host_wait_report_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+ 		return;
+ 	}
+-	const auto waits = g_host_waits.exchange(0, std::memory_order_relaxed);
+-	const auto total = g_host_wait_ns.exchange(0, std::memory_order_relaxed);
+-	const auto worst = g_host_wait_max_ns.exchange(0, std::memory_order_relaxed);
++	const auto snap    = g_host_wait_tracker.TakeSnapshot();
++	const auto staging = snap.by_kind[static_cast<size_t>(SubmitDependencyKind::Staging)];
++	const auto dma     = snap.by_kind[static_cast<size_t>(SubmitDependencyKind::UploadDma)];
+ 	std::printf("Kyty submit waits: last %.0f s, %" PRIu64
+ 	            " batches waited on the host for texture staging copies or upload DMA submits, "
+-	            "%.2f ms in total, longest %.2f ms\n",
+-	            static_cast<double>(now - last) / 1e9, waits, static_cast<double>(total) / 1e6,
+-	            static_cast<double>(worst) / 1e6);
++	            "%.2f ms in total, longest %.2f ms (staging: %" PRIu64 " / %.2f ms max %.2f ms, "
++	            "upload-dma: %" PRIu64 " / %.2f ms max %.2f ms)\n",
++	            static_cast<double>(now - last) / 1e9, snap.batch.waits,
++	            static_cast<double>(snap.batch.total_ns) / 1e6,
++	            static_cast<double>(snap.batch.max_ns) / 1e6, staging.waits,
++	            static_cast<double>(staging.total_ns) / 1e6,
++	            static_cast<double>(staging.max_ns) / 1e6, dma.waits,
++	            static_cast<double>(dma.total_ns) / 1e6, static_cast<double>(dma.max_ns) / 1e6);
+ 	std::fflush(stdout);
+ }
+ 
+@@ -90,6 +115,25 @@ bool SubmitWaitBeforeSignal() {
+ 	return enabled;
+ }
+ 
++int64_t AsyncUploadTuningMode() {
++	return g_async_upload_tuning.Get();
++}
++
++void SyncAsyncUploadWorkerPriority(bool& currently_raised) {
++	const bool want = (g_async_upload_tuning.Get() & 1) != 0;
++	if (want == currently_raised) {
++		return;
++	}
++	if (want) {
++		Common::RaiseServiceThreadPriority();
++	} else {
++#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
++		(void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
++#endif
++	}
++	currently_raised = want;
++}
++
+ void SubmitInfo::WaitHostDependencies() const {
+ 	uint64_t start_ns = 0;
+ 	for (uint32_t i = 0; i < num_host_dependencies; ++i) {
+@@ -98,12 +142,14 @@ void SubmitInfo::WaitHostDependencies() const {
+ 		if (dependency->Submittable(value)) {
+ 			continue;
+ 		}
++		const auto dep_start_ns = SteadyNs();
+ 		if (start_ns == 0) {
+-			start_ns = SteadyNs();
++			start_ns = dep_start_ns;
+ 		}
+ 		Profiler::ScopedFrameWait wait(Profiler::FrameWait::SubmitDependencyWait);
+ 		const CpGaps::Scope       gap(CpGaps::Cat::SubmitWait);
+ 		dependency->WaitSubmittable(value);
++		g_host_wait_tracker.RecordKind(dependency->Kind(), SteadyNs() - dep_start_ns);
+ 	}
+ 	if (start_ns != 0) {
+ 		NoteHostWait(start_ns);
+diff --git a/src/graphics/host_gpu/queueSubmission.h b/src/graphics/host_gpu/queueSubmission.h
+index 3ddb027..64159f7 100644
+--- a/src/graphics/host_gpu/queueSubmission.h
++++ b/src/graphics/host_gpu/queueSubmission.h
+@@ -3,6 +3,7 @@
+ 
+ #include "common/assert.h"
+ #include "common/common.h"
++#include "graphics/host_gpu/submitWaitStats.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
+ #include <array>
+@@ -49,6 +50,10 @@ public:
+ 	virtual void               WaitSubmittable(uint64_t value) = 0;
+ 	// Host-side wait for completion, used when the batch has no free wait slot.
+ 	virtual void WaitHost(uint64_t value) = 0;
++	// Category for "Kyty submit waits:" attribution.
++	[[nodiscard]] virtual SubmitDependencyKind Kind() const noexcept {
++		return SubmitDependencyKind::Other;
++	}
+ };
+ 
+ // KYTY_SUBMIT_WAIT_BEFORE_SIGNAL=1 (startup, default off): batches wait for SubmitDependency work
+@@ -57,6 +62,16 @@ public:
+ // can freeze Windows systems with hardware-accelerated GPU scheduling (RTX 50).
+ [[nodiscard]] bool SubmitWaitBeforeSignal();
+ 
++// KYTY_ASYNC_UPLOAD_TUNING=0|1|2|3 (live, default 0: off): reduces host submit waits on
++// SubmitDependency workers without violating Vulkan wait-after-signal ordering (safe under HAGS).
++//   bit 0 (1): raise StagingCopier and UploadDma worker thread priority to match
++//              QueueSubmissionBroker (eliminates priority inversion against HIGHEST CP/draw-prep).
++//   bit 1 (2): split UploadDma::Worker batches at the urgent value QueueSubmissionBroker is
++//              blocked on, unblocking the submission before copying/submitting later jobs.
++[[nodiscard]] int64_t AsyncUploadTuningMode();
++// Synchronizes the calling worker thread's priority with AsyncUploadTuningMode() bit 0.
++void SyncAsyncUploadWorkerPriority(bool& currently_raised);
++
+ struct SubmitInfo {
+ 	static constexpr uint32_t MaxSemaphores       = 3;
+ 	static constexpr uint32_t MaxHostDependencies = 2;
+diff --git a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+index cbc1707..8340353 100644
+--- a/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
++++ b/src/graphics/host_gpu/renderer/cache/uploadDma.cpp
+@@ -404,6 +404,11 @@ void UploadDma::WaitSubmittable(uint64_t value) {
+ 	if (submitted >= value) {
+ 		return;
+ 	}
++	auto urgent = m_urgent_value.load(std::memory_order_relaxed);
++	while (value > urgent &&
++	       !m_urgent_value.compare_exchange_weak(urgent, value, std::memory_order_release,
++	                                             std::memory_order_relaxed)) {
++	}
+ 	HangWatchdog::Scope wait_scope("upload-dma-submit", reinterpret_cast<uint64_t>(this), value,
+ 	                               submitted);
+ 	while (submitted < value) {
+@@ -521,7 +526,10 @@ void UploadDma::HoldWorkerForTest(bool hold) {
+ void UploadDma::Worker(std::stop_token stop) {
+ 	KYTY_PROFILER_THREAD("Upload DMA");
+ 	(void)stop;
+-	std::vector<Job> jobs;
++	bool priority_raised = false;
++	SyncAsyncUploadWorkerPriority(priority_raised);
++	std::vector<Job>      jobs;
++	std::vector<uint64_t> job_values;
+ 	for (;;) {
+ 		{
+ 			std::unique_lock lock(m_mutex);
+@@ -530,8 +538,33 @@ void UploadDma::Worker(std::stop_token stop) {
+ 			if (m_jobs.empty()) {
+ 				return; // stopping and drained
+ 			}
+-			jobs.swap(m_jobs);
++			const bool split_enabled = (AsyncUploadTuningMode() & 2) != 0;
++			const auto urgent =
++			    split_enabled ? m_urgent_value.load(std::memory_order_acquire) : uint64_t {0};
++			if (split_enabled && m_jobs.size() > 1 &&
++			    urgent > m_submitted.load(std::memory_order_relaxed) &&
++			    urgent < m_jobs.back().value) {
++				job_values.clear();
++				job_values.reserve(m_jobs.size());
++				for (const auto& j: m_jobs) {
++					job_values.push_back(j.value);
++				}
++				const auto count = SplitUploadBatchPrefix(job_values, urgent);
++				if (count < m_jobs.size()) {
++					jobs.reserve(count);
++					for (size_t i = 0; i < count; ++i) {
++						jobs.push_back(std::move(m_jobs[i]));
++					}
++					m_jobs.erase(m_jobs.begin(),
++					             m_jobs.begin() + static_cast<std::ptrdiff_t>(count));
++				} else {
++					jobs.swap(m_jobs);
++				}
++			} else {
++				jobs.swap(m_jobs);
++			}
+ 		}
++		SyncAsyncUploadWorkerPriority(priority_raised);
+ 		// KYTY_UPLOAD_DMA_HOST_COPY: the staged bytes the command processor left to this worker,
+ 		// written before the submission below makes them visible to the transfer.
+ 		// KYTY_DEFER_PROTECTS: the pages' write protections first, so a guest write landing before
+diff --git a/src/graphics/host_gpu/renderer/cache/uploadDma.h b/src/graphics/host_gpu/renderer/cache/uploadDma.h
+index d3eefef..3ad9ea2 100644
+--- a/src/graphics/host_gpu/renderer/cache/uploadDma.h
++++ b/src/graphics/host_gpu/renderer/cache/uploadDma.h
+@@ -160,6 +160,9 @@ public:
+ 	}
+ 	void WaitSubmittable(uint64_t value) override;
+ 	void WaitHost(uint64_t value) override;
++	[[nodiscard]] SubmitDependencyKind Kind() const noexcept override {
++		return SubmitDependencyKind::UploadDma;
++	}
+ 
+ private:
+ 	// The host copies of one job. The worker makes them before it submits the job's transfer,
+@@ -232,6 +235,8 @@ private:
+ 	std::atomic<uint64_t>   m_host_bytes_done {0};
+ 	// Newest value whose transfer vkQueueSubmit2 has returned for (written by the worker).
+ 	std::atomic<uint64_t>   m_submitted {0};
++	// Newest value QueueSubmissionBroker is actively blocked waiting for (KYTY_ASYNC_UPLOAD_TUNING).
++	std::atomic<uint64_t>   m_urgent_value {0};
+ 	// Shared.
+ 	std::mutex              m_mutex;
+ 	std::condition_variable m_available;
+diff --git a/src/graphics/host_gpu/renderer/image/stagingCopier.cpp b/src/graphics/host_gpu/renderer/image/stagingCopier.cpp
+index 50da96c..ddaae1f 100644
+--- a/src/graphics/host_gpu/renderer/image/stagingCopier.cpp
++++ b/src/graphics/host_gpu/renderer/image/stagingCopier.cpp
+@@ -107,6 +107,8 @@ void StagingCopier::Run(Job& job) {
+ void StagingCopier::Worker(std::stop_token stop) {
+ 	KYTY_PROFILER_THREAD("Texture staging copies");
+ 	(void)stop;
++	bool priority_raised = false;
++	SyncAsyncUploadWorkerPriority(priority_raised);
+ 	for (;;) {
+ 		Job job;
+ 		{
+@@ -118,6 +120,7 @@ void StagingCopier::Worker(std::stop_token stop) {
+ 			job = std::move(m_jobs.front());
+ 			m_jobs.pop_front();
+ 		}
++		SyncAsyncUploadWorkerPriority(priority_raised);
+ 		Run(job);
+ 		m_completed.store(job.value, std::memory_order_release);
+ 		m_completed.notify_all();
+diff --git a/src/graphics/host_gpu/renderer/image/stagingCopier.h b/src/graphics/host_gpu/renderer/image/stagingCopier.h
+index 2488824..da541fd 100644
+--- a/src/graphics/host_gpu/renderer/image/stagingCopier.h
++++ b/src/graphics/host_gpu/renderer/image/stagingCopier.h
+@@ -54,6 +54,9 @@ public:
+ 	}
+ 	void WaitSubmittable(uint64_t value) override { WaitHost(value); }
+ 	void WaitHost(uint64_t value) override;
++	[[nodiscard]] SubmitDependencyKind Kind() const noexcept override {
++		return SubmitDependencyKind::Staging;
++	}
+ 
+ private:
+ 	struct Job {
+diff --git a/src/graphics/host_gpu/submitWaitStats.h b/src/graphics/host_gpu/submitWaitStats.h
+new file mode 100644
+index 0000000..2534d0d
+--- /dev/null
++++ b/src/graphics/host_gpu/submitWaitStats.h
+@@ -0,0 +1,97 @@
++#ifndef KYTY_GRAPHICS_HOST_GPU_SUBMITWAITSTATS_H_
++#define KYTY_GRAPHICS_HOST_GPU_SUBMITWAITSTATS_H_
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <span>
++
++namespace Libs::Graphics {
++
++enum class SubmitDependencyKind : uint8_t {
++	Other     = 0,
++	Staging   = 1,
++	UploadDma = 2,
++	Count     = 3,
++};
++
++// Pure prefix-split helper for UploadDma::Worker (KYTY_ASYNC_UPLOAD_TUNING bit 1):
++// given ascending queued job values and an urgent value that QueueSubmissionBroker is blocked
++// waiting for, returns the number of prefix jobs [0, count) to protect, copy and submit first
++// so the blocked submission unblocks without waiting for later queued command buffers.
++[[nodiscard]] inline size_t SplitUploadBatchPrefix(std::span<const uint64_t> job_values,
++                                                   uint64_t                  urgent_value) noexcept {
++	if (job_values.empty() || urgent_value == 0 || urgent_value >= job_values.back()) {
++		return job_values.size();
++	}
++	const auto it = std::lower_bound(job_values.begin(), job_values.end(), urgent_value);
++	if (it == job_values.end()) {
++		return job_values.size();
++	}
++	return static_cast<size_t>(it - job_values.begin()) + 1u;
++}
++
++struct SubmitWaitBucketSnapshot {
++	uint64_t waits    = 0;
++	uint64_t total_ns = 0;
++	uint64_t max_ns   = 0;
++};
++
++struct SubmitWaitSnapshot {
++	SubmitWaitBucketSnapshot                                                      batch;
++	std::array<SubmitWaitBucketSnapshot, static_cast<size_t>(SubmitDependencyKind::Count)> by_kind {};
++};
++
++class SubmitWaitTracker {
++public:
++	void RecordKind(SubmitDependencyKind kind, uint64_t wait_ns) noexcept {
++		const auto idx = static_cast<size_t>(kind);
++		if (idx < m_kind.size()) {
++			m_kind[idx].Record(wait_ns);
++		}
++	}
++
++	void RecordBatch(uint64_t wait_ns) noexcept { m_batch.Record(wait_ns); }
++
++	[[nodiscard]] SubmitWaitSnapshot TakeSnapshot() noexcept {
++		SubmitWaitSnapshot snap {};
++		snap.batch = m_batch.Take();
++		for (size_t i = 0; i < m_kind.size(); ++i) {
++			snap.by_kind[i] = m_kind[i].Take();
++		}
++		return snap;
++	}
++
++private:
++	struct Bucket {
++		std::atomic<uint64_t> waits {0};
++		std::atomic<uint64_t> total_ns {0};
++		std::atomic<uint64_t> max_ns {0};
++
++		void Record(uint64_t wait_ns) noexcept {
++			waits.fetch_add(1, std::memory_order_relaxed);
++			total_ns.fetch_add(wait_ns, std::memory_order_relaxed);
++			auto cur = max_ns.load(std::memory_order_relaxed);
++			while (wait_ns > cur &&
++			       !max_ns.compare_exchange_weak(cur, wait_ns, std::memory_order_relaxed)) {
++			}
++		}
++
++		[[nodiscard]] SubmitWaitBucketSnapshot Take() noexcept {
++			return {
++			    waits.exchange(0, std::memory_order_relaxed),
++			    total_ns.exchange(0, std::memory_order_relaxed),
++			    max_ns.exchange(0, std::memory_order_relaxed),
++			};
++		}
++	};
++
++	Bucket                                                      m_batch;
++	std::array<Bucket, static_cast<size_t>(SubmitDependencyKind::Count)> m_kind;
++};
++
++} // namespace Libs::Graphics
++
++#endif // KYTY_GRAPHICS_HOST_GPU_SUBMITWAITSTATS_H_
+diff --git a/tests/SubmitWaitTests.cpp b/tests/SubmitWaitTests.cpp
+new file mode 100644
+index 0000000..054f716
+--- /dev/null
++++ b/tests/SubmitWaitTests.cpp
+@@ -0,0 +1,118 @@
++#include "graphics/host_gpu/submitWaitStats.h"
++
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++namespace {
++
++int g_failures = 0;
++
++void Check(bool cond, const char* expr, int line) {
++	if (!cond) {
++		std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
++		++g_failures;
++	}
++}
++
++#define CHECK(expr) Check((expr), #expr, __LINE__)
++
++void TestSplitUploadBatchPrefix() {
++	using Libs::Graphics::SplitUploadBatchPrefix;
++
++	// Empty queue returns 0.
++	{
++		std::vector<uint64_t> empty;
++		CHECK(SplitUploadBatchPrefix(empty, 0) == 0);
++		CHECK(SplitUploadBatchPrefix(empty, 5) == 0);
++	}
++
++	// Single job never splits.
++	{
++		const std::array<uint64_t, 1> single {10};
++		CHECK(SplitUploadBatchPrefix(single, 0) == 1);
++		CHECK(SplitUploadBatchPrefix(single, 5) == 1);
++		CHECK(SplitUploadBatchPrefix(single, 10) == 1);
++		CHECK(SplitUploadBatchPrefix(single, 15) == 1);
++	}
++
++	// Multi-job queue: urgent == 0 or urgent >= tail takes whole batch.
++	{
++		const std::array<uint64_t, 5> jobs {10, 11, 12, 13, 14};
++		CHECK(SplitUploadBatchPrefix(jobs, 0) == 5);
++		CHECK(SplitUploadBatchPrefix(jobs, 14) == 5);
++		CHECK(SplitUploadBatchPrefix(jobs, 99) == 5);
++
++		// Exact matches in the interior split strictly after urgent.
++		CHECK(SplitUploadBatchPrefix(jobs, 10) == 1);
++		CHECK(SplitUploadBatchPrefix(jobs, 11) == 2);
++		CHECK(SplitUploadBatchPrefix(jobs, 12) == 3);
++		CHECK(SplitUploadBatchPrefix(jobs, 13) == 4);
++
++		// Urgent below front still makes forward progress with the first job.
++		CHECK(SplitUploadBatchPrefix(jobs, 7) == 1);
++	}
++
++	// Non-contiguous values: urgent falling between two job values selects the first >= urgent.
++	{
++		const std::array<uint64_t, 4> jobs {10, 15, 20, 30};
++		CHECK(SplitUploadBatchPrefix(jobs, 12) == 2); // covers 15 >= 12
++		CHECK(SplitUploadBatchPrefix(jobs, 16) == 3); // covers 20 >= 16
++		CHECK(SplitUploadBatchPrefix(jobs, 29) == 4); // covers 30 >= 29
++	}
++}
++
++void TestSubmitWaitTracker() {
++	using Libs::Graphics::SubmitDependencyKind;
++	using Libs::Graphics::SubmitWaitTracker;
++
++	SubmitWaitTracker tracker;
++	tracker.RecordKind(SubmitDependencyKind::Staging, 200'000);
++	tracker.RecordKind(SubmitDependencyKind::Staging, 500'000);
++	tracker.RecordKind(SubmitDependencyKind::UploadDma, 1'200'000);
++	tracker.RecordKind(SubmitDependencyKind::UploadDma, 400'000);
++	tracker.RecordBatch(1'400'000);
++	tracker.RecordBatch(900'000);
++
++	const auto snap = tracker.TakeSnapshot();
++	CHECK(snap.batch.waits == 2);
++	CHECK(snap.batch.total_ns == 2'300'000);
++	CHECK(snap.batch.max_ns == 1'400'000);
++
++	const auto st = snap.by_kind[static_cast<size_t>(SubmitDependencyKind::Staging)];
++	CHECK(st.waits == 2);
++	CHECK(st.total_ns == 700'000);
++	CHECK(st.max_ns == 500'000);
++
++	const auto dma = snap.by_kind[static_cast<size_t>(SubmitDependencyKind::UploadDma)];
++	CHECK(dma.waits == 2);
++	CHECK(dma.total_ns == 1'600'000);
++	CHECK(dma.max_ns == 1'200'000);
++
++	const auto other = snap.by_kind[static_cast<size_t>(SubmitDependencyKind::Other)];
++	CHECK(other.waits == 0);
++	CHECK(other.total_ns == 0);
++	CHECK(other.max_ns == 0);
++
++	// Snapshot resets all counters atomically.
++	const auto after = tracker.TakeSnapshot();
++	CHECK(after.batch.waits == 0);
++	CHECK(after.batch.total_ns == 0);
++	CHECK(after.batch.max_ns == 0);
++	CHECK(after.by_kind[static_cast<size_t>(SubmitDependencyKind::Staging)].waits == 0);
++	CHECK(after.by_kind[static_cast<size_t>(SubmitDependencyKind::UploadDma)].waits == 0);
++}
++
++} // namespace
++
++int main() {
++	TestSplitUploadBatchPrefix();
++	TestSubmitWaitTracker();
++	if (g_failures != 0) {
++		std::fprintf(stderr, "SubmitWaitTests: %d failure(s)\n", g_failures);
++		return 1;
++	}
++	std::printf("SubmitWaitTests: OK\n");
++	return 0;
++}
