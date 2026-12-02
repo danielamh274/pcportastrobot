@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 04:29:17 -0300
+Subject: [PATCH] perf(scheduler): backport int22 lock-free PopReadyOperations
+ (KYTY_POP_READY_FAST)
+
+Backport KYTY_POP_READY_FAST (default 0, live switch) from Jetsku/KytyPS5 u59-windows-20261118-int22 (dd9f990).
+
+- Track the front tick of m_pending_operations in atomic m_pending_front_tick (updated under m_operation_mutex on every push/pop).
+- Mode 1 returns from PopReadyOperations() without taking m_operation_mutex when the queue is empty or the front belongs to the open recording tick.
+- Mode 2 also avoids locking while the front tick is not yet known complete, throttling MasterSemaphore::Refresh() to KYTY_PENDING_REFRESH_US (else 50 us).
+- Add PopReadyFastTests covering parsing, mode 0/1/2 gating, throttling, live switch transitions, and concurrent push/pop visibility.
+---
+ CMakeLists.txt                                |  11 +
+ .../host_gpu/renderer/commandScheduler.cpp    |  33 +++
+ .../host_gpu/renderer/commandScheduler.h      |   3 +
+ src/graphics/host_gpu/renderer/popReadyFast.h |  67 +++++
+ tests/PopReadyFastTests.cpp                   | 260 ++++++++++++++++++
+ 5 files changed, 374 insertions(+)
+ create mode 100644 src/graphics/host_gpu/renderer/popReadyFast.h
+ create mode 100644 tests/PopReadyFastTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..13bfa57 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -733,6 +733,16 @@ if(LINUX)
+ 	target_link_libraries(live_switch_tests Threads::Threads)
+ endif()
+ 
++# KYTY_POP_READY_FAST (graphics/host_gpu/renderer/popReadyFast.h): lock-free draw-entry pop gate.
++add_executable(pop_ready_fast_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/PopReadyFastTests.cpp"
++)
++target_link_libraries(pop_ready_fast_tests common)
++target_include_directories(pop_ready_fast_tests PRIVATE ${inc_headers})
++if(LINUX)
++	target_link_libraries(pop_ready_fast_tests Threads::Threads)
++endif()
++
+ # KYTY_GUEST_PROBE (common/guestProbe.h): probes retiring while other threads run through them, and a
+ # deferred probe sharing a normal probe's address.
+ add_executable(guest_probe_tests EXCLUDE_FROM_ALL
+@@ -1247,6 +1257,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME cpu_placement_vcache_pending
+ 	         COMMAND $<TARGET_FILE:cpu_placement_tests> --vcache pending)
+ 	add_test(NAME live_switch COMMAND $<TARGET_FILE:live_switch_tests>)
++	add_test(NAME pop_ready_fast COMMAND $<TARGET_FILE:pop_ready_fast_tests>)
+ 	add_test(NAME guest_probe_retire COMMAND $<TARGET_FILE:guest_probe_tests>)
+ 	add_test(NAME guest_probe_shared COMMAND $<TARGET_FILE:guest_probe_tests> --shared)
+ 	add_test(NAME guest_probe_equals COMMAND $<TARGET_FILE:guest_probe_tests> --equals)
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index f86d3b5..038c0e4 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
++#include "graphics/host_gpu/renderer/popReadyFast.h"
+ 
+ #include "common/assert.h"
+ #include "common/cpuPlacement.h"
+@@ -294,7 +295,34 @@ static bool PendingOpsNoWait() {
+ 	return g_pending_ops_nowait.On();
+ }
+ 
++// KYTY_POP_READY_FAST (live, default 0; backport from Jetsku/KytyPS5 u59-windows-20261118-int22):
++// the non-waiting pop at every draw and dispatch (PopReadyOperations, with KYTY_RENDERER_BATCH's
++// early returns) first reads the queue front's tick without taking m_operation_mutex, and returns
++// immediately when the queue is empty or its first operation belongs to the open recording tick.
++// Mode 2 also avoids locking while the front operation's tick is not known complete, querying the
++// GPU's progress (MasterSemaphore::Refresh) at most once per KYTY_PENDING_REFRESH_US (else 50 us).
++// A push racing the read is seen by the next pop, as a push just after a locked check is.
++static Live::Switch g_pop_ready_fast("KYTY_POP_READY_FAST", PopReadyFast::ParseMode);
++
++static uint64_t PendingRefreshIntervalNs();
++
+ void CommandScheduler::PopReadyOperations() {
++	if (const auto fast = g_pop_ready_fast.Get(); fast > 0 && Common::RendererBatchEnabled()) {
++		const auto front  = m_pending_front_tick.load(std::memory_order_acquire);
++		const auto action = PopReadyFast::Evaluate(
++		    fast, true, front, CurrentTick(), [this](uint64_t tick) { return m_master.IsFree(tick); },
++		    [] { return GpuTiming::NowNs(); }, [] { return PendingRefreshIntervalNs(); },
++		    m_last_pending_refresh_ns);
++		if (action == PopReadyFast::Action::Skip) {
++			return;
++		}
++		if (action == PopReadyFast::Action::RefreshAndCheck) {
++			m_master.Refresh();
++			if (!m_master.IsFree(front)) {
++				return;
++			}
++		}
++	}
+ 	PopOperations(!PendingOpsNoWait());
+ }
+ 
+@@ -363,6 +391,10 @@ void CommandScheduler::PopOperations(bool wait_for_priority) {
+ 			}
+ 			operation = std::move(m_pending_operations.front());
+ 			m_pending_operations.pop();
++			m_pending_front_tick.store(
++			    m_pending_operations.empty() ? PopReadyFast::kEmptyFrontTick
++			                                 : m_pending_operations.front().tick,
++			    std::memory_order_release);
+ 		}
+ 		if (wait_for_priority) {
+ 			WaitPriorityOperations(operation.tick);
+@@ -385,6 +417,7 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation)
+ 			m_diagnostic_generic_completion = true;
+ 		}
+ 		m_pending_operations.push({std::move(operation), CurrentTick()});
++		m_pending_front_tick.store(m_pending_operations.front().tick, std::memory_order_release);
+ 		return;
+ 	}
+ 	if (g_deferred_callback_scheduler == this) {
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.h b/src/graphics/host_gpu/renderer/commandScheduler.h
+index aee1cea..a7a4f78 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.h
++++ b/src/graphics/host_gpu/renderer/commandScheduler.h
+@@ -190,6 +190,9 @@ private:
+ 	CommandBuffer                m_command;
+ 	DynamicState                 m_dynamic_state;
+ 	std::queue<PendingOperation> m_pending_operations;
++	// KYTY_POP_READY_FAST: the tick of m_pending_operations' front (UINT64_MAX: empty), written
++	// under m_operation_mutex at every push and pop; PopReadyOperations reads it without the lock.
++	std::atomic<uint64_t>        m_pending_front_tick {UINT64_MAX};
+ 	std::queue<PendingOperation> m_priority_operations;
+ 	std::mutex                   m_operation_mutex;
+ 	std::condition_variable      m_operation_available;
+diff --git a/src/graphics/host_gpu/renderer/popReadyFast.h b/src/graphics/host_gpu/renderer/popReadyFast.h
+new file mode 100644
+index 0000000..b2464bd
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/popReadyFast.h
+@@ -0,0 +1,67 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_POPREADYFAST_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_POPREADYFAST_H_
++
++#include <cstdint>
++#include <cstdlib>
++
++namespace Libs::Graphics::PopReadyFast {
++
++inline constexpr uint64_t kEmptyFrontTick   = UINT64_MAX;
++inline constexpr uint64_t kDefaultRefreshNs = 50'000u;
++
++enum class Action : uint8_t {
++	RunLocked,
++	Skip,
++	RefreshAndCheck,
++};
++
++// Parse KYTY_POP_READY_FAST (live, default 0; values: 0 = off, 1 = lock-free empty/current-tick
++// fast exit, 2 = also throttle Refresh while front tick is not known complete). Negative or
++// unparseable values resolve to 0.
++[[nodiscard]] inline int64_t ParseMode(const char* value) noexcept {
++	if (value == nullptr) {
++		return 0;
++	}
++	char*      end    = nullptr;
++	const auto parsed = std::strtoll(value, &end, 10);
++	if (end == value || parsed <= 0) {
++		return 0;
++	}
++	return parsed >= 2 ? 2 : 1;
++}
++
++// Fast-path decision for CommandScheduler::PopReadyOperations().
++// Matches upstream Jetsku/KytyPS5 u59-windows-20261118-int22 (dd9f990):
++//  - mode 1: lock-free read of m_pending_front_tick returns immediately when the queue is empty
++//    or its front operation belongs to the open recording tick (>= current_tick), without touching
++//    m_operation_mutex or m_master.
++//  - mode 2: when the front operation's tick is not yet known complete (!is_free(front_tick)),
++//    also avoids taking m_operation_mutex and throttles MasterSemaphore::Refresh() to at most once
++//    per pending_refresh_ns (KYTY_PENDING_REFRESH_US, else 50 us).
++template <typename IsFreeFn, typename NowNsFn, typename IntervalNsFn>
++[[nodiscard]] inline Action Evaluate(int64_t mode, bool renderer_batch, uint64_t front_tick,
++                                     uint64_t current_tick, IsFreeFn&& is_free, NowNsFn&& now_ns,
++                                     IntervalNsFn&& pending_refresh_ns,
++                                     uint64_t& last_refresh_ns) noexcept {
++	if (mode <= 0 || !renderer_batch) {
++		return Action::RunLocked;
++	}
++	if (front_tick == kEmptyFrontTick || front_tick >= current_tick) {
++		return Action::Skip;
++	}
++	if (mode >= 2 && !is_free(front_tick)) {
++		const uint64_t now       = now_ns();
++		const uint64_t interval  = pending_refresh_ns();
++		const uint64_t effective = interval != 0 ? interval : kDefaultRefreshNs;
++		if (now >= last_refresh_ns && (now - last_refresh_ns) < effective) {
++			return Action::Skip;
++		}
++		last_refresh_ns = now;
++		return Action::RefreshAndCheck;
++	}
++	return Action::RunLocked;
++}
++
++} // namespace Libs::Graphics::PopReadyFast
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_POPREADYFAST_H_
+diff --git a/tests/PopReadyFastTests.cpp b/tests/PopReadyFastTests.cpp
+new file mode 100644
+index 0000000..a1ba670
+--- /dev/null
++++ b/tests/PopReadyFastTests.cpp
+@@ -0,0 +1,260 @@
++#include "common/liveSwitch.h"
++#include "graphics/host_gpu/renderer/popReadyFast.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <queue>
++#include <thread>
++#include <vector>
++
++namespace {
++
++using Libs::Graphics::PopReadyFast::Action;
++using Libs::Graphics::PopReadyFast::Evaluate;
++using Libs::Graphics::PopReadyFast::kDefaultRefreshNs;
++using Libs::Graphics::PopReadyFast::kEmptyFrontTick;
++using Libs::Graphics::PopReadyFast::ParseMode;
++
++void Check(bool cond, const char* what) {
++	if (!cond) {
++		std::fprintf(stderr, "PopReadyFastTests FAILED: %s\n", what);
++		std::exit(1);
++	}
++}
++
++void TestParseMode() {
++	Check(ParseMode(nullptr) == 0, "null defaults to 0");
++	Check(ParseMode("") == 0, "empty defaults to 0");
++	Check(ParseMode("0") == 0, "0 -> 0");
++	Check(ParseMode("-1") == 0, "negative -> 0");
++	Check(ParseMode("abc") == 0, "non-numeric -> 0");
++	Check(ParseMode("1") == 1, "1 -> 1");
++	Check(ParseMode("2") == 2, "2 -> 2");
++	Check(ParseMode("99") == 2, ">2 clamps to 2");
++}
++
++void TestModeOffAndBatchDisabled() {
++	uint64_t last_refresh = 0;
++	int      is_free_calls = 0;
++	int      now_calls     = 0;
++
++	const auto a0 = Evaluate(
++	    0, true, kEmptyFrontTick, 10,
++	    [&](uint64_t) {
++		    is_free_calls++;
++		    return false;
++	    },
++	    [&] {
++		    now_calls++;
++		    return uint64_t {100'000};
++	    },
++	    [] { return uint64_t {0}; }, last_refresh);
++	Check(a0 == Action::RunLocked, "mode 0 always runs locked");
++	Check(is_free_calls == 0 && now_calls == 0, "mode 0 does not probe master or clock");
++
++	const auto a1 = Evaluate(
++	    2, false, kEmptyFrontTick, 10,
++	    [&](uint64_t) {
++		    is_free_calls++;
++		    return false;
++	    },
++	    [&] {
++		    now_calls++;
++		    return uint64_t {100'000};
++	    },
++	    [] { return uint64_t {0}; }, last_refresh);
++	Check(a1 == Action::RunLocked, "renderer_batch=false always runs locked");
++	Check(is_free_calls == 0 && now_calls == 0, "batch off does not probe master or clock");
++}
++
++void TestMode1ShortCircuitsWithoutMasterOrClock() {
++	uint64_t last_refresh  = 0;
++	int      is_free_calls = 0;
++	int      now_calls     = 0;
++
++	auto probe_free = [&](uint64_t) {
++		is_free_calls++;
++		return false;
++	};
++	auto probe_now = [&] {
++		now_calls++;
++		return uint64_t {1'000'000};
++	};
++	auto zero_interval = [] { return uint64_t {0}; };
++
++	Check(Evaluate(1, true, kEmptyFrontTick, 5, probe_free, probe_now, zero_interval,
++	               last_refresh) == Action::Skip,
++	      "mode 1 skips empty queue");
++	Check(Evaluate(1, true, 5, 5, probe_free, probe_now, zero_interval, last_refresh) ==
++	          Action::Skip,
++	      "mode 1 skips front == current_tick");
++	Check(Evaluate(1, true, 8, 5, probe_free, probe_now, zero_interval, last_refresh) ==
++	          Action::Skip,
++	      "mode 1 skips front > current_tick");
++	Check(Evaluate(1, true, 4, 5, probe_free, probe_now, zero_interval, last_refresh) ==
++	          Action::RunLocked,
++	      "mode 1 falls through when front < current_tick");
++	Check(is_free_calls == 0 && now_calls == 0, "mode 1 never queries master or clock");
++}
++
++void TestMode2RefreshThrottling() {
++	uint64_t last_refresh = 0;
++	int      now_calls    = 0;
++	uint64_t fake_now     = 1'000'000;
++	uint64_t interval_ns  = 0; // use default 50 us
++
++	auto not_free = [](uint64_t) { return false; };
++	auto is_free  = [](uint64_t) { return true; };
++	auto get_now  = [&] {
++		now_calls++;
++		return fake_now;
++	};
++	auto get_interval = [&] { return interval_ns; };
++
++	// Empty / recording tick still skip without calling clock.
++	Check(Evaluate(2, true, kEmptyFrontTick, 10, not_free, get_now, get_interval, last_refresh) ==
++	          Action::Skip,
++	      "mode 2 skips empty");
++	Check(Evaluate(2, true, 10, 10, not_free, get_now, get_interval, last_refresh) == Action::Skip,
++	      "mode 2 skips recording tick");
++	Check(now_calls == 0, "mode 2 does not read clock on empty/recording tick");
++
++	// First unfree front triggers RefreshAndCheck and records timestamp.
++	Check(Evaluate(2, true, 7, 10, not_free, get_now, get_interval, last_refresh) ==
++	          Action::RefreshAndCheck,
++	      "mode 2 refreshes on first unfree front");
++	Check(last_refresh == 1'000'000, "last_refresh updated on RefreshAndCheck");
++
++	// Within default 50 us window -> Skip without refreshing.
++	fake_now = 1'000'000 + kDefaultRefreshNs - 1;
++	Check(Evaluate(2, true, 7, 10, not_free, get_now, get_interval, last_refresh) == Action::Skip,
++	      "mode 2 skips inside default 50 us window");
++	Check(last_refresh == 1'000'000, "last_refresh unchanged when skipped");
++
++	// At exact 50 us boundary -> RefreshAndCheck again.
++	fake_now = 1'000'000 + kDefaultRefreshNs;
++	Check(Evaluate(2, true, 7, 10, not_free, get_now, get_interval, last_refresh) ==
++	          Action::RefreshAndCheck,
++	      "mode 2 refreshes at default 50 us boundary");
++	Check(last_refresh == fake_now, "last_refresh updated at boundary");
++
++	// Custom KYTY_PENDING_REFRESH_US (200 us) overrides default 50 us.
++	interval_ns = 200'000;
++	fake_now += 150'000;
++	Check(Evaluate(2, true, 7, 10, not_free, get_now, get_interval, last_refresh) == Action::Skip,
++	      "mode 2 respects 200 us override");
++	fake_now += 50'000;
++	Check(Evaluate(2, true, 7, 10, not_free, get_now, get_interval, last_refresh) ==
++	          Action::RefreshAndCheck,
++	      "mode 2 refreshes at 200 us boundary");
++
++	// Once known free, immediately falls through to RunLocked without reading clock.
++	const int before_free_now_calls = now_calls;
++	Check(Evaluate(2, true, 7, 10, is_free, get_now, get_interval, last_refresh) ==
++	          Action::RunLocked,
++	      "mode 2 runs locked immediately when front is free");
++	Check(now_calls == before_free_now_calls, "mode 2 skips clock when front is already free");
++}
++
++void TestLiveSwitchTransitions() {
++	Live::Switch sw("KYTY_POP_READY_FAST_TEST", ParseMode);
++	Check(sw.Get() == 0, "live switch default is 0");
++	Live::Testing::StageText("KYTY_POP_READY_FAST_TEST=2\n");
++	Live::OnCpFlip();
++	Check(sw.Get() == 2, "live switch transitions to 2");
++	Live::Testing::StageText("KYTY_POP_READY_FAST_TEST=1\n");
++	Live::OnCpFlip();
++	Check(sw.Get() == 1, "live switch transitions to 1");
++	Live::Testing::StageText("KYTY_POP_READY_FAST_TEST=0\n");
++	Live::OnCpFlip();
++	Check(sw.Get() == 0, "live switch transitions back to 0");
++}
++
++void TestConcurrentFrontTickVisibility() {
++	// Mirrors CommandScheduler's m_pending_operations + m_pending_front_tick contract:
++	// concurrent DeferOperation producers push ticks under the mutex and publish the front tick
++	// with release; the single CP thread reads m_pending_front_tick with acquire and drains every
++	// completed tick.
++	constexpr uint64_t kTotalOps = 4000;
++	std::mutex            mu;
++	std::queue<uint64_t>  pending;
++	std::atomic<uint64_t> front_tick {kEmptyFrontTick};
++	std::atomic<uint64_t> current_tick {1};
++	std::atomic<uint64_t> gpu_tick {0};
++	std::atomic<bool>     done {false};
++
++	std::thread producer([&] {
++		for (uint64_t i = 1; i <= kTotalOps; i++) {
++			const uint64_t tick = current_tick.fetch_add(1, std::memory_order_acq_rel);
++			{
++				std::lock_guard lock(mu);
++				pending.push(tick);
++				front_tick.store(pending.front(), std::memory_order_release);
++			}
++			if ((i & 7u) == 0) {
++				gpu_tick.store(tick, std::memory_order_release);
++			}
++		}
++		gpu_tick.store(current_tick.load(std::memory_order_acquire), std::memory_order_release);
++		done.store(true, std::memory_order_release);
++	});
++
++	uint64_t popped       = 0;
++	uint64_t last_refresh = 0;
++	uint64_t fake_now     = 1'000'000;
++
++	auto drain_once = [&](bool blocking) {
++		const uint64_t cur   = current_tick.load(std::memory_order_acquire);
++		const uint64_t front = front_tick.load(std::memory_order_acquire);
++		if (!blocking) {
++			fake_now += 10'000;
++			const auto action = Evaluate(
++			    2, true, front, cur,
++			    [&](uint64_t t) { return gpu_tick.load(std::memory_order_acquire) >= t; },
++			    [&] { return fake_now; }, [] { return uint64_t {50'000}; }, last_refresh);
++			if (action == Action::Skip) {
++				return;
++			}
++			if (action == Action::RefreshAndCheck &&
++			    gpu_tick.load(std::memory_order_acquire) < front) {
++				return;
++			}
++		}
++		for (;;) {
++			std::lock_guard lock(mu);
++			if (pending.empty() || gpu_tick.load(std::memory_order_acquire) < pending.front()) {
++				return;
++			}
++			pending.pop();
++			front_tick.store(pending.empty() ? kEmptyFrontTick : pending.front(),
++			                 std::memory_order_release);
++			popped++;
++		}
++	};
++
++	while (!done.load(std::memory_order_acquire)) {
++		drain_once(false);
++	}
++	drain_once(true);
++	producer.join();
++
++	Check(popped == kTotalOps, "all deferred operations popped exactly once");
++	Check(front_tick.load(std::memory_order_acquire) == kEmptyFrontTick,
++	      "front tick reset to empty sentinel");
++}
++
++} // namespace
++
++int main() {
++	TestParseMode();
++	TestModeOffAndBatchDisabled();
++	TestMode1ShortCircuitsWithoutMasterOrClock();
++	TestMode2RefreshThrottling();
++	TestLiveSwitchTransitions();
++	TestConcurrentFrontTickVisibility();
++	std::printf("PopReadyFastTests: all passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
