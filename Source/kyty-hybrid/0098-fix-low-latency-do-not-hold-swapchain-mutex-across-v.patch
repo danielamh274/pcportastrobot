@@ -1,0 +1,307 @@
+From 2be207de310b9bbe5f6d7d64f1d9c6142ec4ad85 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 14:11:30 -0300
+Subject: [PATCH] fix(low-latency): do not hold swapchain mutex across
+ vkQueuePresentKHR
+
+Avoids stalling guest simulation and command-processor Reflex markers behind VSync waits during vkQueuePresentKHR:
+
+- Releases LowLatency::s.mutex before returning from BeginPresent() and re-acquires it in EndPresent() using RAII std::lock_guard. Per the Vulkan 1.4 VK_NV_low_latency2 specification (vk.xml), vkSetLatencyMarkerNV, vkLatencySleepNV, vkSetLatencySleepModeNV, and vkGetLatencyTimingsNV do not require external synchronization on VkSwapchainKHR, and swapchain destruction already occurs on the present thread after queue.waitIdle().
+- Makes next_present_frame atomic and removes the manual lock/unlock pair that could leak the mutex if state toggled mid-present.
+- Adds optional ASTROHYBRID_LOW_LATENCY_BOOST=0 (default 1, preserving existing behavior) and ASTROHYBRID_LOW_LATENCY_FPS_CAP=n (setting VkLatencySleepModeInfoNV::minimumIntervalUs) via LowLatencyPolicy helper and native unit tests in tests/LowLatencyPolicyTests.cpp.
+---
+ CMakeLists.txt                                |  5 ++
+ .../presentation/window/lowLatency.cpp        | 49 ++++++++--------
+ src/graphics/presentation/window/lowLatency.h | 11 +++-
+ .../presentation/window/lowLatencyPolicy.h    | 49 ++++++++++++++++
+ tests/LowLatencyPolicyTests.cpp               | 58 +++++++++++++++++++
+ 5 files changed, 146 insertions(+), 26 deletions(-)
+ create mode 100644 src/graphics/presentation/window/lowLatencyPolicy.h
+ create mode 100644 tests/LowLatencyPolicyTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..8d18853 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1091,6 +1091,10 @@ add_executable(occlusion_query_state_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/O
+ target_include_directories(occlusion_query_state_tests PRIVATE ${inc_headers})
+ add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_tests>)
+ 
++add_executable(low_latency_policy_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LowLatencyPolicyTests.cpp")
++target_include_directories(low_latency_policy_tests PRIVATE ${inc_headers})
++add_test(NAME low_latency_policy COMMAND $<TARGET_FILE:low_latency_policy_tests>)
++
+ # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
+ add_executable(binding_path_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
+@@ -2469,6 +2473,7 @@ if(BUILD_TESTING)
+ 		lod_stats_report_tests
+ 		occlusion_pairs_tests
+ 		occlusion_query_state_tests
++		low_latency_policy_tests
+ 		game_patch_filter_tests
+ 		u59_preset_tests
+ 		lru_cache_tests
+diff --git a/src/graphics/presentation/window/lowLatency.cpp b/src/graphics/presentation/window/lowLatency.cpp
+index eacd64f..365b7a2 100644
+--- a/src/graphics/presentation/window/lowLatency.cpp
++++ b/src/graphics/presentation/window/lowLatency.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/presentation/window/lowLatencyPolicy.h"
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -34,9 +35,9 @@ struct State {
+ 	std::atomic<uint64_t> guest_frame {0};
+ 	std::atomic<uint64_t> gpu_frame {0};
+ 	// Presenter.
+-	uint64_t next_present_frame = 0;
+-	uint64_t last_present_id    = 0;
+-	int64_t  report_ns          = 0;
++	std::atomic<uint64_t> next_present_frame {0};
++	uint64_t              last_present_id = 0;
++	int64_t               report_ns       = 0;
+ 	// Statistics (any thread).
+ 	std::atomic<uint64_t> sleeps {0};
+ 	std::atomic<uint64_t> sleep_us {0};
+@@ -269,18 +270,23 @@ void OnSwapchainCreated(VkSwapchainKHR swapchain) {
+ 		return;
+ 	}
+ 	std::lock_guard<std::mutex> lock(s.mutex);
++	const char* boost_env = std::getenv("ASTROHYBRID_LOW_LATENCY_BOOST");
++	const char* cap_env   = std::getenv("ASTROHYBRID_LOW_LATENCY_FPS_CAP");
++	const int   fps_cap   = cap_env != nullptr ? std::atoi(cap_env) : 0;
++	const auto  cfg       = LowLatencyPolicy::BuildSleepModeConfig(Mode(), boost_env, fps_cap);
+ 	VkLatencySleepModeInfoNV mode {};
+ 	mode.sType             = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+-	mode.lowLatencyMode    = Mode() == 1 ? VK_TRUE : VK_FALSE;
+-	mode.lowLatencyBoost   = Mode() == 1 ? VK_TRUE : VK_FALSE;
+-	mode.minimumIntervalUs = 0;
+-	const auto result = s.set_sleep_mode(s.device, swapchain, &mode);
+-	std::printf("LowLatency: swapchain sleep mode %s -> %s\n",
+-	            Mode() == 1 ? "on (boost)" : "off (measure only)",
+-	            result == VK_SUCCESS ? "ok" : "failed");
++	mode.lowLatencyMode    = cfg.low_latency_mode ? VK_TRUE : VK_FALSE;
++	mode.lowLatencyBoost   = cfg.low_latency_boost ? VK_TRUE : VK_FALSE;
++	mode.minimumIntervalUs = cfg.min_interval_us;
++	const auto result      = s.set_sleep_mode(s.device, swapchain, &mode);
++	std::printf("LowLatency: swapchain sleep mode %s (minInterval %u us) -> %s\n",
++	            cfg.low_latency_mode ? (cfg.low_latency_boost ? "on (boost)" : "on (no boost)")
++	                                 : "off (measure only)",
++	            cfg.min_interval_us, result == VK_SUCCESS ? "ok" : "failed");
+ 	std::fflush(stdout);
+ 	s.swapchain       = result == VK_SUCCESS ? swapchain : VK_NULL_HANDLE;
+-	s.sleep_on        = Mode() == 1;
++	s.sleep_on        = cfg.low_latency_mode;
+ 	s.last_present_id = 0;
+ }
+ 
+@@ -371,32 +377,29 @@ thread_local uint64_t t_frame_gen_present = 0;
+ 
+ void SetNextPresentFrame(uint64_t frame) {
+ 	if (Counting()) {
+-		Get().next_present_frame = frame;
++		Get().next_present_frame.store(frame, std::memory_order_release);
+ 	}
+ }
+ 
+ uint64_t BeginPresent(VkSwapchainKHR swapchain) {
+ 	if (FrameGen::Active()) {
+-		auto& s              = Get();
+-		t_frame_gen_present  = s.next_present_frame;
+-		s.next_present_frame = 0;
++		t_frame_gen_present = Get().next_present_frame.exchange(0, std::memory_order_acq_rel);
+ 		FrameGen::PresentStart(t_frame_gen_present);
+ 		return 0;
+ 	}
+ 	if (!Enabled()) {
+ 		return 0;
+ 	}
+-	auto& s = Get();
+-	s.mutex.lock();
++	auto&                       s = Get();
++	std::lock_guard<std::mutex> lock(s.mutex);
+ 	if (s.swapchain != swapchain) {
+ 		return 0;
+ 	}
+-	const auto frame     = s.next_present_frame;
+-	s.next_present_frame = 0;
+-	if (frame == 0 || frame <= s.last_present_id) {
++	const auto candidate = s.next_present_frame.exchange(0, std::memory_order_acq_rel);
++	const auto frame     = LowLatencyPolicy::ConsumePresentId(candidate, s.last_present_id);
++	if (frame == 0) {
+ 		return 0;
+ 	}
+-	s.last_present_id = frame;
+ 	MarkLocked(s, frame, VK_LATENCY_MARKER_PRESENT_START_NV);
+ 	s.presents_with_id.fetch_add(1, std::memory_order_relaxed);
+ 	return frame;
+@@ -411,12 +414,12 @@ void EndPresent(VkSwapchainKHR swapchain, uint64_t present_id) {
+ 	if (!Enabled()) {
+ 		return;
+ 	}
+-	auto& s = Get();
++	auto&                       s = Get();
++	std::lock_guard<std::mutex> lock(s.mutex);
+ 	if (s.swapchain == swapchain) {
+ 		MarkLocked(s, present_id, VK_LATENCY_MARKER_PRESENT_END_NV);
+ 		Report(s);
+ 	}
+-	s.mutex.unlock();
+ }
+ 
+ } // namespace Libs::Graphics::LowLatency
+diff --git a/src/graphics/presentation/window/lowLatency.h b/src/graphics/presentation/window/lowLatency.h
+index c30fd2b..f52506e 100644
+--- a/src/graphics/presentation/window/lowLatency.h
++++ b/src/graphics/presentation/window/lowLatency.h
+@@ -24,8 +24,12 @@
+ //    (a repeat at vblank) carries no ID.
+ // Every 10 s the presenter reads the driver's own per-frame reports (vkGetLatencyTimingsNV) and
+ // prints "LowLatency 10s: ..."; reports with filled timestamps are the proof the driver is acting
+-// on the markers. Calls naming the swapchain are serialized by one mutex (also held around
+-// vkQueuePresentKHR), as the swapchain is externally synchronized.
++// on the markers. Calls referencing s.swapchain serialize against OnSwapchainDestroyed via s.mutex,
++// without holding s.mutex across vkQueuePresentKHR so simulation/render-submit markers and
++// vkLatencySleepNV never stall behind VSync waits.
++// Optional overrides when ASTROHYBRID_LOW_LATENCY=1:
++//  - ASTROHYBRID_LOW_LATENCY_BOOST=0 (default 1): disable lowLatencyBoost.
++//  - ASTROHYBRID_LOW_LATENCY_FPS_CAP=n (default 0): set VkLatencySleepModeInfoNV::minimumIntervalUs.
+ namespace Libs::Graphics::LowLatency {
+ 
+ // The environment switch (read once).
+@@ -54,7 +58,8 @@ void                   EndCpuFlip(uint64_t frame);
+ // Presenter.
+ void SetNextPresentFrame(uint64_t frame);
+ // Around vkQueuePresentKHR (present thread): Begin returns the present ID to chain (0: none) and
+-// takes the swapchain mutex; End marks PRESENT_END and releases it.
++// marks PRESENT_START; End marks PRESENT_END and runs periodic reports (s.mutex is not held across
++// vkQueuePresentKHR).
+ [[nodiscard]] uint64_t BeginPresent(VkSwapchainKHR swapchain);
+ void EndPresent(VkSwapchainKHR swapchain, uint64_t present_id);
+ 
+diff --git a/src/graphics/presentation/window/lowLatencyPolicy.h b/src/graphics/presentation/window/lowLatencyPolicy.h
+new file mode 100644
+index 0000000..9a71f92
+--- /dev/null
++++ b/src/graphics/presentation/window/lowLatencyPolicy.h
+@@ -0,0 +1,49 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_LOWLATENCYPOLICY_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_LOWLATENCYPOLICY_H_
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++
++namespace Libs::Graphics::LowLatencyPolicy {
++
++struct SleepModeConfig {
++	bool     low_latency_mode  = false;
++	bool     low_latency_boost = false;
++	uint32_t min_interval_us   = 0;
++};
++
++// Computes VkLatencySleepModeInfoNV parameters from ASTROHYBRID_LOW_LATENCY mode (0=off, 1=on,
++// 2=measure), optional ASTROHYBRID_LOW_LATENCY_BOOST ("0" disables boost; default on when mode==1),
++// and optional ASTROHYBRID_LOW_LATENCY_FPS_CAP (0=disabled, else clamped [10, 1000] FPS).
++[[nodiscard]] inline SleepModeConfig BuildSleepModeConfig(int         mode,
++                                                          const char* boost_env,
++                                                          int         fps_cap) noexcept {
++	SleepModeConfig cfg {};
++	if (mode == 1) {
++		cfg.low_latency_mode  = true;
++		cfg.low_latency_boost = boost_env == nullptr || std::strcmp(boost_env, "0") != 0;
++		if (fps_cap > 0) {
++			const int clamped   = std::clamp(fps_cap, 10, 1000);
++			cfg.min_interval_us = static_cast<uint32_t>(
++			    std::llround(1'000'000.0 / static_cast<double>(clamped)));
++		}
++	}
++	return cfg;
++}
++
++// Returns the present ID to chain into VkPresentIdKHR if `candidate` is strictly newer than
++// `last_present_id`, updating `last_present_id`; otherwise returns 0 (repeat present).
++[[nodiscard]] inline uint64_t ConsumePresentId(uint64_t  candidate,
++                                               uint64_t& last_present_id) noexcept {
++	if (candidate == 0 || candidate <= last_present_id) {
++		return 0;
++	}
++	last_present_id = candidate;
++	return candidate;
++}
++
++} // namespace Libs::Graphics::LowLatencyPolicy
++
++#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_LOWLATENCYPOLICY_H_
+diff --git a/tests/LowLatencyPolicyTests.cpp b/tests/LowLatencyPolicyTests.cpp
+new file mode 100644
+index 0000000..c172fe9
+--- /dev/null
++++ b/tests/LowLatencyPolicyTests.cpp
+@@ -0,0 +1,58 @@
++#include "graphics/presentation/window/lowLatencyPolicy.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace {
++
++using namespace Libs::Graphics::LowLatencyPolicy;
++
++void Require(bool cond, const char* msg) {
++	if (!cond) {
++		std::fprintf(stderr, "FAIL: %s\n", msg);
++		std::exit(1);
++	}
++}
++
++void TestSleepModeConfig() {
++	// Mode 0 (off) and mode 2 (measure-only) always leave sleep/boost/interval disabled.
++	const auto off = BuildSleepModeConfig(0, "1", 120);
++	Require(!off.low_latency_mode && !off.low_latency_boost && off.min_interval_us == 0,
++	        "mode 0 disables sleep mode");
++	const auto measure = BuildSleepModeConfig(2, "1", 120);
++	Require(!measure.low_latency_mode && !measure.low_latency_boost && measure.min_interval_us == 0,
++	        "mode 2 measure-only disables sleep mode");
++
++	// Mode 1 defaults to boost on (preserving prior behavior) and no FPS cap.
++	const auto on_default = BuildSleepModeConfig(1, nullptr, 0);
++	Require(on_default.low_latency_mode && on_default.low_latency_boost &&
++	            on_default.min_interval_us == 0,
++	        "mode 1 default enables boost and zero interval");
++
++	// Opt-out boost and optional FPS cap.
++	const auto on_noboost_cap = BuildSleepModeConfig(1, "0", 120);
++	Require(on_noboost_cap.low_latency_mode && !on_noboost_cap.low_latency_boost &&
++	            on_noboost_cap.min_interval_us == 8333,
++	        "mode 1 boost=0 cap=120 -> 8333 us");
++
++	const auto clamped = BuildSleepModeConfig(1, "1", 5000);
++	Require(clamped.min_interval_us == 1000, "fps cap clamps high to 1000 fps");
++}
++
++void TestConsumePresentId() {
++	uint64_t last = 0;
++	Require(ConsumePresentId(0, last) == 0 && last == 0, "zero candidate ignored");
++	Require(ConsumePresentId(1, last) == 1 && last == 1, "first frame accepted");
++	Require(ConsumePresentId(1, last) == 0 && last == 1, "duplicate repeat present ignored");
++	Require(ConsumePresentId(5, last) == 5 && last == 5, "newer frame accepted");
++	Require(ConsumePresentId(3, last) == 0 && last == 5, "older out-of-order frame ignored");
++}
++
++} // namespace
++
++int main() {
++	TestSleepModeConfig();
++	TestConsumePresentId();
++	std::printf("LowLatencyPolicyTests: all passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
