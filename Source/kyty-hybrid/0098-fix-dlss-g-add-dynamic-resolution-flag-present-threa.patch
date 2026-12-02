@@ -1,0 +1,507 @@
+From 622d5f6d9ee40cfa51d742806f09ef97b2bb870b Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 04:57:05 -0300
+Subject: [PATCH] fix(dlss-g): add dynamic resolution flag, present-thread
+ options sync, and single get-state telemetry
+
+Fixes Streamline DLSS-G thread-safety and telemetry bugs and adds opt-in dynamic-resolution support matching NVIDIA Streamline ProgrammingGuideDLSS_G sections 6, 10, 12, and 13:
+
+- Serializes all slDLSSGSetOptions and slDLSSGGetState calls under options_mutex and defers mvec/depth size option updates from the command-processor thread to PresentStart() on the present thread.
+- Adds opt-in ASTROHYBRID_DLSSG_DYNAMIC_RES=1 (default 0) setting sl::DLSSGFlags::eDynamicResolutionEnabled with fixed dynamicResWidth/Height (default 0 = auto half-backbuffer, overridable via ASTROHYBRID_DLSSG_DYNAMIC_RES_WIDTH/HEIGHT) and per-frame ResourceTag extents instead of re-invoking slDLSSGSetOptions on every DRS transition.
+- Eliminates the redundant second slDLSSGGetState call in Summary() that reset numFramesActuallyPresented to 0 on the 10-second log line, passing the state fetched in PresentEnd() directly.
+- Adds opt-in ASTROHYBRID_DLSSG_REFLEX_BOOST=1 (eLowLatencyWithBoost) and ASTROHYBRID_DLSSG_FPS_CAP=n (ReflexOptions::frameLimitUs), logs bIsVsyncSupportAvailable on device init, and fixes atomic counters for cross-thread telemetry.
+- Adds native unit tests in tests/FrameGenPolicyTests.cpp.
+---
+ CMakeLists.txt                                |   5 +
+ src/graphics/host_gpu/renderer/frameGen.cpp   | 164 +++++++++++++-----
+ src/graphics/host_gpu/renderer/frameGen.h     |   6 +
+ .../host_gpu/renderer/frameGenPolicy.h        |  74 ++++++++
+ tests/FrameGenPolicyTests.cpp                 |  68 ++++++++
+ 5 files changed, 272 insertions(+), 45 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/frameGenPolicy.h
+ create mode 100644 tests/FrameGenPolicyTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..48dfa91 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1091,6 +1091,10 @@ add_executable(occlusion_query_state_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/O
+ target_include_directories(occlusion_query_state_tests PRIVATE ${inc_headers})
+ add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_tests>)
+ 
++add_executable(frame_gen_policy_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/FrameGenPolicyTests.cpp")
++target_include_directories(frame_gen_policy_tests PRIVATE ${inc_headers})
++add_test(NAME frame_gen_policy COMMAND $<TARGET_FILE:frame_gen_policy_tests>)
++
+ # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
+ add_executable(binding_path_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
+@@ -2469,6 +2473,7 @@ if(BUILD_TESTING)
+ 		lod_stats_report_tests
+ 		occlusion_pairs_tests
+ 		occlusion_query_state_tests
++		frame_gen_policy_tests
+ 		game_patch_filter_tests
+ 		u59_preset_tests
+ 		lru_cache_tests
+diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
+index 1d0db8c..50a1bf5 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.cpp
++++ b/src/graphics/host_gpu/renderer/frameGen.cpp
+@@ -1,5 +1,6 @@
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ 
++#include "graphics/host_gpu/renderer/frameGenPolicy.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
+ 
+ #include <algorithm>
+@@ -175,14 +176,20 @@ struct State {
+ 	Mat                   projection {};   // unjittered, row-major row vectors
+ 	Mat                   view {};
+ 	Mat                   previous_view_projection {};
+-	uint32_t              frames_generated = 1;
+-	uint32_t              mvec_width = 0, mvec_height = 0;
+-	uint64_t              tags = 0, tag_failures = 0, sleeps = 0;
+-	uint64_t              presents = 0, presented_frames = 0;
+-	std::atomic<double>   shown_ratio {1.0};
+-	int64_t               print_ns = 0;
+-	// ASTROHYBRID_DLSSG_TARGET: adaptive multiplier (present thread, options under options_mutex).
+-	std::mutex            options_mutex;
++	uint32_t                         frames_generated = 1;
++	uint32_t                         mvec_width = 0, mvec_height = 0;
++	uint32_t                         pending_mvec_width = 0, pending_mvec_height = 0;
++	std::atomic<bool>                options_dirty {false};
++	FrameGenPolicy::DynamicResConfig dynamic_res {};
++	bool                             reflex_boost = false;
++	uint32_t                         reflex_fps_cap = 0;
++	std::atomic<uint64_t>            tags {0}, tag_failures {0}, sleeps {0};
++	uint64_t                         presents = 0, presented_frames = 0;
++	std::atomic<double>              shown_ratio {1.0};
++	int64_t                          print_ns = 0;
++	// All slDLSSGSetOptions / slDLSSGGetState calls are serialized under options_mutex (neither API
++	// is thread-safe per sl_dlss_g.h) and deferred option updates execute on the present thread.
++	std::mutex                       options_mutex;
+ 	uint32_t              target_fps = 0;
+ 	uint32_t              max_frames = 3;
+ 	int64_t               window_ns = 0;
+@@ -228,48 +235,69 @@ void Marker(sl::PCLMarker marker, uint64_t frame) {
+ 	}
+ }
+ 
+-void ApplyOptions() {
+-	auto&              s = Get();
+-	std::scoped_lock   lock(s.options_mutex);
++void ApplyOptionsLocked(State& s) {
++	const auto         plan = FrameGenPolicy::BuildOptionsPlan(s.dynamic_res, s.frames_generated,
++	                                                           s.mvec_width, s.mvec_height);
+ 	sl::ViewportHandle viewport {0};
+ 	sl::DLSSGOptions   options {};
+ 	options.mode                = sl::DLSSGMode::eOn;
+-	options.numFramesToGenerate = s.frames_generated;
+-	options.mvecDepthWidth      = s.mvec_width;
+-	options.mvecDepthHeight     = s.mvec_height;
+-	const auto result           = s.api.dlssg_set_options(viewport, options);
+-	std::printf("DLSS-G: options mode on, %u generated frame(s) per frame, mvec/depth %ux%u -> %d\n",
+-	            s.frames_generated, s.mvec_width, s.mvec_height, static_cast<int>(result));
++	options.numFramesToGenerate = plan.frames_to_gen;
++	if (plan.use_dynamic_res) {
++		options.flags            = sl::DLSSGFlags::eDynamicResolutionEnabled;
++		options.dynamicResWidth  = plan.dynamic_res_w;
++		options.dynamicResHeight = plan.dynamic_res_h;
++	} else {
++		options.mvecDepthWidth  = plan.mvec_depth_w;
++		options.mvecDepthHeight = plan.mvec_depth_h;
++	}
++	const auto result = s.api.dlssg_set_options(viewport, options);
++	if (plan.use_dynamic_res) {
++		std::printf("DLSS-G: options mode on, %u generated frame(s) per frame, dynamic res %ux%u (0=auto) -> %d\n",
++		            plan.frames_to_gen, plan.dynamic_res_w, plan.dynamic_res_h, static_cast<int>(result));
++	} else {
++		std::printf("DLSS-G: options mode on, %u generated frame(s) per frame, mvec/depth %ux%u -> %d\n",
++		            plan.frames_to_gen, plan.mvec_depth_w, plan.mvec_depth_h, static_cast<int>(result));
++	}
+ 	std::fflush(stdout);
+ }
+ 
+-void Summary() {
++void ApplyOptions() {
++	auto&            s = Get();
++	std::scoped_lock lock(s.options_mutex);
++	ApplyOptionsLocked(s);
++}
++
++void Summary(sl::Result state_result, const sl::DLSSGState& state) {
+ 	auto&      s   = Get();
+ 	const auto now = NowNs();
+ 	if (s.print_ns == 0) {
+ 		s.print_ns = now;
+ 		return;
+ 	}
+-	if (now - s.print_ns < 10'000'000'000LL) {
++	const int64_t elapsed_ns = now - s.print_ns;
++	if (elapsed_ns < 10'000'000'000LL) {
+ 		return;
+ 	}
+ 	s.print_ns = now;
+-	sl::ViewportHandle viewport {0};
+-	sl::DLSSGState     state {};
+-	const auto         result = s.api.dlssg_get_state(viewport, state, nullptr);
++	const double   window_game_fps = elapsed_ns > 0
++	                                     ? static_cast<double>(s.presents) * 1e9 / static_cast<double>(elapsed_ns)
++	                                     : 0.0;
++	const double   reported_fps    = s.target_fps != 0 ? s.game_fps : window_game_fps;
++	const uint64_t tags            = s.tags.exchange(0, std::memory_order_relaxed);
++	const uint64_t tag_failures    = s.tag_failures.exchange(0, std::memory_order_relaxed);
++	const uint64_t sleeps          = s.sleeps.exchange(0, std::memory_order_relaxed);
+ 	std::printf("DLSS-G 10s: %llu game presents, %llu frames shown (%.2f per game frame) | state %d status 0x%x, last %u, max generated %u, "
+ 	            "VRAM %.0f MiB | tags %llu (failed %llu), reflex sleeps %llu, camera %s | multiplier %ux, "
+ 	            "game %.1f FPS, %u switches\n",
+ 	            static_cast<unsigned long long>(s.presents), static_cast<unsigned long long>(s.presented_frames),
+ 	            s.presents == 0 ? 0.0 : static_cast<double>(s.presented_frames) / static_cast<double>(s.presents),
+-	            static_cast<int>(result), static_cast<unsigned>(state.status),
++	            static_cast<int>(state_result), static_cast<unsigned>(state.status),
+ 	            state.numFramesActuallyPresented, state.numFramesToGenerateMax,
+ 	            static_cast<double>(state.estimatedVRAMUsageInBytes) / 1048576.0,
+-	            static_cast<unsigned long long>(s.tags), static_cast<unsigned long long>(s.tag_failures),
+-	            static_cast<unsigned long long>(s.sleeps), s.camera_valid ? "yes" : "no",
+-	            s.frames_generated + 1, s.game_fps, s.switches);
++	            static_cast<unsigned long long>(tags), static_cast<unsigned long long>(tag_failures),
++	            static_cast<unsigned long long>(sleeps), s.camera_valid ? "yes" : "no",
++	            s.frames_generated + 1, reported_fps, s.switches);
+ 	std::fflush(stdout);
+-	s.tags = s.tag_failures = s.sleeps = 0;
+ 	s.presents = s.presented_frames = 0;
+ }
+ 
+@@ -344,6 +372,23 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_MAX_FRAMES"); value != nullptr) {
+ 		s.max_frames = static_cast<uint32_t>(std::clamp(std::atoi(value), 1, 5));
+ 	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_DYNAMIC_RES");
++	    value != nullptr && std::strcmp(value, "1") == 0) {
++		s.dynamic_res.enabled = true;
++	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_DYNAMIC_RES_WIDTH"); value != nullptr) {
++		s.dynamic_res.target_w = static_cast<uint32_t>(std::max(0, std::atoi(value)));
++	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_DYNAMIC_RES_HEIGHT"); value != nullptr) {
++		s.dynamic_res.target_h = static_cast<uint32_t>(std::max(0, std::atoi(value)));
++	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_REFLEX_BOOST");
++	    value != nullptr && std::strcmp(value, "1") == 0) {
++		s.reflex_boost = true;
++	}
++	if (const char* value = std::getenv("ASTROHYBRID_DLSSG_FPS_CAP"); value != nullptr) {
++		s.reflex_fps_cap = static_cast<uint32_t>(std::max(0, std::atoi(value)));
++	}
+ 	std::printf("DLSS-G: Streamline initialised; Vulkan through sl.interposer.dll\n");
+ 	std::fflush(stdout);
+ 	return s.api.gipa;
+@@ -373,16 +418,23 @@ void OnDeviceReady() {
+ 		return;
+ 	}
+ 	sl::ReflexOptions reflex {};
+-	reflex.mode = sl::ReflexMode::eLowLatency;
++	reflex.mode         = s.reflex_boost ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
++	reflex.frameLimitUs = FrameGenPolicy::ReflexFrameLimitUsFromFps(static_cast<int>(s.reflex_fps_cap));
+ 	const auto reflex_result = s.api.reflex_set_options(reflex);
+ 	sl::ViewportHandle viewport {0};
+ 	sl::DLSSGState     state {};
+-	const auto         state_result = s.api.dlssg_get_state(viewport, state, nullptr);
+-	std::printf("DLSS-G: Reflex low latency -> %d; runtime state -> %d, status 0x%x, max generated frames "
+-	            "%u, dynamic MFG supported %d\n",
++	sl::Result         state_result = sl::Result::eOk;
++	{
++		std::scoped_lock lock(s.options_mutex);
++		state_result = s.api.dlssg_get_state(viewport, state, nullptr);
++	}
++	std::printf("DLSS-G: Reflex %s (cap %u us) -> %d; runtime state -> %d, status 0x%x, max generated frames "
++	            "%u, dynamic MFG supported %d, vsync supported %d\n",
++	            s.reflex_boost ? "low latency + boost" : "low latency", reflex.frameLimitUs,
+ 	            static_cast<int>(reflex_result), static_cast<int>(state_result),
+ 	            static_cast<unsigned>(state.status), state.numFramesToGenerateMax,
+-	            static_cast<int>(state.bIsDynamicMFGSupported));
++	            static_cast<int>(state.bIsDynamicMFGSupported),
++	            static_cast<int>(state.bIsVsyncSupportAvailable));
+ 	if (state.numFramesToGenerateMax != 0 && s.frames_generated > state.numFramesToGenerateMax) {
+ 		std::printf("DLSS-G: %u generated frames requested, the runtime allows %u\n", s.frames_generated,
+ 		            state.numFramesToGenerateMax);
+@@ -415,7 +467,7 @@ void GuestFrameEnd(uint64_t frame) {
+ 	Marker(sl::PCLMarker::eSimulationEnd, frame);
+ 	if (auto* token = Token(frame + 1); token != nullptr) {
+ 		s.api.reflex_sleep(*token);
+-		s.sleeps++;
++		s.sleeps.fetch_add(1, std::memory_order_relaxed);
+ 	}
+ 	Marker(sl::PCLMarker::eSimulationStart, frame + 1);
+ }
+@@ -503,6 +555,14 @@ void PresentStart(uint64_t frame) {
+ 		Fsr::PresentStart(frame);
+ 		return;
+ 	}
++	auto& s = Get();
++	if (s.active.load(std::memory_order_acquire) &&
++	    s.options_dirty.exchange(false, std::memory_order_acq_rel)) {
++		std::scoped_lock lock(s.options_mutex);
++		s.mvec_width  = s.pending_mvec_width;
++		s.mvec_height = s.pending_mvec_height;
++		ApplyOptionsLocked(s);
++	}
+ 	Marker(sl::PCLMarker::ePresentStart, frame);
+ }
+ 
+@@ -516,7 +576,12 @@ void PresentEnd(uint64_t frame) {
+ 		auto&              s = Get();
+ 		sl::ViewportHandle viewport {0};
+ 		sl::DLSSGState     state {};
+-		if (s.api.dlssg_get_state(viewport, state, nullptr) == sl::Result::eOk) {
++		sl::Result         state_result = sl::Result::eOk;
++		{
++			std::scoped_lock lock(s.options_mutex);
++			state_result = s.api.dlssg_get_state(viewport, state, nullptr);
++		}
++		if (state_result == sl::Result::eOk) {
+ 			s.presents++;
+ 			s.presented_frames += state.numFramesActuallyPresented;
+ 			const double shown = std::max(1u, state.numFramesActuallyPresented);
+@@ -526,7 +591,7 @@ void PresentEnd(uint64_t frame) {
+ 		if (s.target_fps != 0) {
+ 			Adapt();
+ 		}
+-		Summary();
++		Summary(state_result, state);
+ 	}
+ }
+ 
+@@ -583,13 +648,20 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 	const uint64_t frame = CurrentFrame();
+ 	auto*          token = Token(frame);
+ 	if (token == nullptr) {
+-		s.tag_failures++;
++		s.tag_failures.fetch_add(1, std::memory_order_relaxed);
+ 		return false;
+ 	}
+-	if (s.mvec_width != width || s.mvec_height != height) {
+-		s.mvec_width  = width;
+-		s.mvec_height = height;
+-		ApplyOptions();
++	if (!s.dynamic_res.enabled) {
++		std::scoped_lock lock(s.options_mutex);
++		const uint32_t   ref_w = s.options_dirty.load(std::memory_order_relaxed) ? s.pending_mvec_width
++		                                                                         : s.mvec_width;
++		const uint32_t   ref_h = s.options_dirty.load(std::memory_order_relaxed) ? s.pending_mvec_height
++		                                                                         : s.mvec_height;
++		if (FrameGenPolicy::NeedsOptionsUpdateForMvecResize(false, ref_w, ref_h, width, height)) {
++			s.pending_mvec_width  = width;
++			s.pending_mvec_height = height;
++			s.options_dirty.store(true, std::memory_order_release);
++		}
+ 	}
+ 	const auto resource = [](const ImageInput& in) {
+ 		sl::Resource r(sl::ResourceType::eTex2d, reinterpret_cast<void*>(in.image), nullptr,
+@@ -605,13 +677,15 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 	};
+ 	sl::Resource       depth_res  = resource(depth);
+ 	sl::Resource       motion_res = resource(motion);
++	const sl::Extent   tag_extent {0, 0, width, height};
++	const sl::Extent*  extent_ptr = s.dynamic_res.enabled ? &tag_extent : nullptr;
+ 	sl::ResourceTag    tags[]     = {
+-        sl::ResourceTag(&depth_res, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow),
+-        sl::ResourceTag(&motion_res, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow)};
++        sl::ResourceTag(&depth_res, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, extent_ptr),
++        sl::ResourceTag(&motion_res, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, extent_ptr)};
+ 	sl::ViewportHandle viewport {0};
+ 	if (s.api.set_tag(*token, viewport, tags, 2, reinterpret_cast<sl::CommandBuffer*>(cmd)) !=
+ 	    sl::Result::eOk) {
+-		s.tag_failures++;
++		s.tag_failures.fetch_add(1, std::memory_order_relaxed);
+ 		return false;
+ 	}
+ 	sl::Constants consts {};
+@@ -666,10 +740,10 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 	consts.motionVectorsDilated      = sl::Boolean::eFalse;
+ 	consts.motionVectorsJittered     = sl::Boolean::eTrue;
+ 	if (s.api.set_constants(consts, *token, viewport) != sl::Result::eOk) {
+-		s.tag_failures++;
++		s.tag_failures.fetch_add(1, std::memory_order_relaxed);
+ 		return false;
+ 	}
+-	s.tags++;
++	s.tags.fetch_add(1, std::memory_order_relaxed);
+ 	return true;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/frameGen.h b/src/graphics/host_gpu/renderer/frameGen.h
+index e3f33ab..220a2de 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.h
++++ b/src/graphics/host_gpu/renderer/frameGen.h
+@@ -29,6 +29,12 @@
+ // ASTROHYBRID_DLSSG_TARGET=n (default 0 = fixed): adaptive whole multiplier instead: every half second
+ // the smallest multiplier keeping the screen at or above n FPS for the game's measured rate (up at
+ // once, down after 2 s), at most ASTROHYBRID_DLSSG_MAX_FRAMES (default 3) generated frames.
++// ASTROHYBRID_DLSSG_DYNAMIC_RES=1 (default 0): sets sl::DLSSGFlags::eDynamicResolutionEnabled with
++// fixed dynamicResWidth/Height (ASTROHYBRID_DLSSG_DYNAMIC_RES_WIDTH/HEIGHT, default 0 = Streamline
++// auto half-backbuffer) and per-frame ResourceTag extents instead of calling slDLSSGSetOptions on
++// every DRS resize.
++// ASTROHYBRID_DLSSG_REFLEX_BOOST=1 (default 0): use sl::ReflexMode::eLowLatencyWithBoost.
++// ASTROHYBRID_DLSSG_FPS_CAP=n (default 0): optional Reflex frame rate cap via frameLimitUs.
+ // One "DLSS-G 10s:" console line every 10 s with the runtime's status and frames presented.
+ namespace Libs::Graphics::FrameGen {
+ 
+diff --git a/src/graphics/host_gpu/renderer/frameGenPolicy.h b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+new file mode 100644
+index 0000000..5f974ea
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/frameGenPolicy.h
+@@ -0,0 +1,74 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FRAMEGENPOLICY_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FRAMEGENPOLICY_H_
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace Libs::Graphics::FrameGenPolicy {
++
++struct DynamicResConfig {
++	bool     enabled    = false;
++	uint32_t target_w   = 0; // 0 => let Streamline pick half backbuffer per ProgrammingGuideDLSS_G §10.0
++	uint32_t target_h   = 0;
++};
++
++struct OptionsPlan {
++	bool     use_dynamic_res = false;
++	uint32_t dynamic_res_w   = 0;
++	uint32_t dynamic_res_h   = 0;
++	uint32_t mvec_depth_w    = 0;
++	uint32_t mvec_depth_h    = 0;
++	uint32_t frames_to_gen   = 1;
++};
++
++// Computes the Streamline DLSSGOptions geometry fields for either dynamic-resolution mode
++// (eDynamicResolutionEnabled with fixed dynamicResWidth/Height and zero per-frame mvec churn)
++// or fixed-resolution legacy mode (explicit mvecDepthWidth/Height).
++[[nodiscard]] inline OptionsPlan BuildOptionsPlan(const DynamicResConfig& dyn,
++                                                  uint32_t                frames_generated,
++                                                  uint32_t                mvec_w,
++                                                  uint32_t                mvec_h) noexcept {
++	OptionsPlan plan {};
++	plan.frames_to_gen = std::max(1u, frames_generated);
++	if (dyn.enabled) {
++		plan.use_dynamic_res = true;
++		plan.dynamic_res_w   = dyn.target_w;
++		plan.dynamic_res_h   = dyn.target_h;
++		plan.mvec_depth_w    = 0;
++		plan.mvec_depth_h    = 0;
++	} else {
++		plan.use_dynamic_res = false;
++		plan.mvec_depth_w    = mvec_w;
++		plan.mvec_depth_h    = mvec_h;
++	}
++	return plan;
++}
++
++// Returns true when an incoming per-frame MVec/Depth size change requires queuing a deferred
++// slDLSSGSetOptions update on the present thread. In dynamic-resolution mode, extents are
++// passed per-frame on ResourceTag::extent and options MUST NOT be mutated per DRS transition.
++[[nodiscard]] inline bool NeedsOptionsUpdateForMvecResize(bool     dynamic_res_enabled,
++                                                          uint32_t current_w,
++                                                          uint32_t current_h,
++                                                          uint32_t next_w,
++                                                          uint32_t next_h) noexcept {
++	if (dynamic_res_enabled) {
++		return false;
++	}
++	return next_w != 0 && next_h != 0 && (current_w != next_w || current_h != next_h);
++}
++
++// Converts an optional user FPS cap (ASTROHYBRID_DLSSG_FPS_CAP) into ReflexOptions::frameLimitUs.
++// Returns 0 (disabled) for cap <= 0, clamped to [10, 1000] FPS otherwise.
++[[nodiscard]] inline uint32_t ReflexFrameLimitUsFromFps(int fps_cap) noexcept {
++	if (fps_cap <= 0) {
++		return 0;
++	}
++	const int clamped = std::clamp(fps_cap, 10, 1000);
++	return static_cast<uint32_t>(std::llround(1'000'000.0 / static_cast<double>(clamped)));
++}
++
++} // namespace Libs::Graphics::FrameGenPolicy
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_FRAMEGENPOLICY_H_
+diff --git a/tests/FrameGenPolicyTests.cpp b/tests/FrameGenPolicyTests.cpp
+new file mode 100644
+index 0000000..ff4f121
+--- /dev/null
++++ b/tests/FrameGenPolicyTests.cpp
+@@ -0,0 +1,68 @@
++#include "graphics/host_gpu/renderer/frameGenPolicy.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace {
++
++using namespace Libs::Graphics::FrameGenPolicy;
++
++void Require(bool cond, const char* msg) {
++	if (!cond) {
++		std::fprintf(stderr, "FAIL: %s\n", msg);
++		std::exit(1);
++	}
++}
++
++void TestDynamicResOptionsPlan() {
++	const DynamicResConfig off {};
++	const auto             legacy = BuildOptionsPlan(off, 2, 2432, 1368);
++	Require(!legacy.use_dynamic_res, "legacy disables dynamic res flag");
++	Require(legacy.frames_to_gen == 2, "legacy keeps frames_generated");
++	Require(legacy.mvec_depth_w == 2432 && legacy.mvec_depth_h == 1368, "legacy sets mvecDepth");
++	Require(legacy.dynamic_res_w == 0 && legacy.dynamic_res_h == 0, "legacy leaves dynamicRes zero");
++
++	const DynamicResConfig on_auto {true, 0, 0};
++	const auto             dyn_auto = BuildOptionsPlan(on_auto, 3, 2432, 1368);
++	Require(dyn_auto.use_dynamic_res, "dynamic res enables flag");
++	Require(dyn_auto.frames_to_gen == 3, "dynamic res keeps frames_generated");
++	Require(dyn_auto.dynamic_res_w == 0 && dyn_auto.dynamic_res_h == 0, "auto dynamic res passes 0,0");
++	Require(dyn_auto.mvec_depth_w == 0 && dyn_auto.mvec_depth_h == 0, "dynamic res leaves mvecDepth zero");
++
++	const DynamicResConfig on_fixed {true, 1920, 1080};
++	const auto             dyn_fixed = BuildOptionsPlan(on_fixed, 0, 2880, 1620);
++	Require(dyn_fixed.frames_to_gen == 1, "frames_to_gen clamps minimum to 1");
++	Require(dyn_fixed.dynamic_res_w == 1920 && dyn_fixed.dynamic_res_h == 1080,
++	        "fixed dynamic res preserves configured dimensions");
++}
++
++void TestResizeDirtyPolicy() {
++	Require(!NeedsOptionsUpdateForMvecResize(true, 2432, 1368, 2880, 1620),
++	        "dynamic res never re-applies options on DRS resize");
++	Require(!NeedsOptionsUpdateForMvecResize(false, 2432, 1368, 2432, 1368),
++	        "legacy mode ignores identical mvec size");
++	Require(!NeedsOptionsUpdateForMvecResize(false, 2432, 1368, 0, 0),
++	        "legacy mode ignores zero mvec size");
++	Require(NeedsOptionsUpdateForMvecResize(false, 2432, 1368, 2880, 1620),
++	        "legacy mode queues deferred present-thread options update on mvec resize");
++}
++
++void TestReflexFrameLimit() {
++	Require(ReflexFrameLimitUsFromFps(0) == 0, "zero fps cap disables limit");
++	Require(ReflexFrameLimitUsFromFps(-60) == 0, "negative fps cap disables limit");
++	Require(ReflexFrameLimitUsFromFps(60) == 16667, "60 fps -> 16667 us");
++	Require(ReflexFrameLimitUsFromFps(120) == 8333, "120 fps -> 8333 us");
++	Require(ReflexFrameLimitUsFromFps(240) == 4167, "240 fps -> 4167 us");
++	Require(ReflexFrameLimitUsFromFps(5) == 100000, "fps cap clamps minimum to 10 fps");
++	Require(ReflexFrameLimitUsFromFps(5000) == 1000, "fps cap clamps maximum to 1000 fps");
++}
++
++} // namespace
++
++int main() {
++	TestDynamicResOptionsPlan();
++	TestResizeDirtyPolicy();
++	TestReflexFrameLimit();
++	std::printf("FrameGenPolicyTests: all passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
