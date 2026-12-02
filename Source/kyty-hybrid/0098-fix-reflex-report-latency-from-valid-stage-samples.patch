@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 05:22:31 -0300
+Subject: [PATCH] fix(reflex): report latency from valid stage samples
+
+---
+ CMakeLists.txt                                |  5 ++
+ .../presentation/window/latencyInterval.h     | 30 +++++++++++
+ .../presentation/window/lowLatency.cpp        | 52 +++++++++----------
+ tests/LatencyIntervalTests.cpp                | 33 ++++++++++++
+ 4 files changed, 93 insertions(+), 27 deletions(-)
+ create mode 100644 src/graphics/presentation/window/latencyInterval.h
+ create mode 100644 tests/LatencyIntervalTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..5dcca28 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -842,6 +842,9 @@ add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCom
+ target_link_libraries(device_compat_tests Vulkan::Headers)
+ target_include_directories(device_compat_tests PRIVATE ${inc_headers})
+ 
++add_executable(latency_interval_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/LatencyIntervalTests.cpp")
++target_include_directories(latency_interval_tests PRIVATE "${KYTY_SOURCE_DIR}")
++
+ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
+@@ -1345,6 +1348,7 @@ if(BUILD_TESTING)
+ 		TIMEOUT 180)
+ 	add_test(NAME vram_budget COMMAND $<TARGET_FILE:vram_budget_tests>)
+ 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
++	add_test(NAME latency_interval COMMAND $<TARGET_FILE:latency_interval_tests>)
+ 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
+ 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
+ 	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
+@@ -2478,6 +2482,7 @@ if(BUILD_TESTING)
+ 		pipeline_list_tests
+ 		vram_budget_tests
+ 		device_compat_tests
++		latency_interval_tests
+ 		shader_precompile_tests
+ 		shader_vertex_metadata_tests
+ 		resource_materialization_tests
+diff --git a/src/graphics/presentation/window/latencyInterval.h b/src/graphics/presentation/window/latencyInterval.h
+new file mode 100644
+index 0000000..21d97b7
+--- /dev/null
++++ b/src/graphics/presentation/window/latencyInterval.h
+@@ -0,0 +1,30 @@
++#ifndef KYTY_GRAPHICS_PRESENTATION_WINDOW_LATENCY_INTERVAL_H_
++#define KYTY_GRAPHICS_PRESENTATION_WINDOW_LATENCY_INTERVAL_H_
++
++#include <cstdint>
++#include <optional>
++
++namespace Libs::Graphics::LowLatency {
++
++struct LatencyInterval {
++	void Record(uint64_t start_us, uint64_t end_us) {
++		if (start_us != 0 && end_us >= start_us) {
++			sum_us += end_us - start_us;
++			++samples;
++		}
++	}
++
++	[[nodiscard]] std::optional<double> AverageMs() const {
++		if (samples == 0) {
++			return std::nullopt;
++		}
++		return static_cast<double>(sum_us) / samples / 1000.0;
++	}
++
++	uint64_t sum_us  = 0;
++	uint32_t samples = 0;
++};
++
++} // namespace Libs::Graphics::LowLatency
++
++#endif // KYTY_GRAPHICS_PRESENTATION_WINDOW_LATENCY_INTERVAL_H_
+diff --git a/src/graphics/presentation/window/lowLatency.cpp b/src/graphics/presentation/window/lowLatency.cpp
+index eacd64f..6692e13 100644
+--- a/src/graphics/presentation/window/lowLatency.cpp
++++ b/src/graphics/presentation/window/lowLatency.cpp
+@@ -2,13 +2,16 @@
+ 
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/presentation/window/latencyInterval.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <mutex>
++#include <string>
+ #include <vector>
+ 
+ namespace Libs::Graphics::LowLatency {
+@@ -114,6 +117,16 @@ void EndGuestFrame(uint64_t frame) {
+ 	Mark(frame + 1, VK_LATENCY_MARKER_SIMULATION_START_NV);
+ }
+ 
++std::string Describe(const LatencyInterval& interval) {
++	const auto average = interval.AverageMs();
++	if (!average) {
++		return "n/a";
++	}
++	char description[64] {};
++	std::snprintf(description, sizeof(description), "%.2f ms (%u samples)", *average, interval.samples);
++	return description;
++}
++
+ void Report(State& s) {
+ 	// Called with s.mutex held, from the presenter.
+ 	const auto now = NowNs();
+@@ -137,38 +150,23 @@ void Report(State& s) {
+ 	if (!reports.empty()) {
+ 		s.timings(s.device, s.swapchain, &query);
+ 	}
+-	uint64_t filled = 0, total = 0, sim = 0, queue = 0, gpu = 0;
+-	uint64_t with_present = 0, with_gpu = 0;
+-	for (uint32_t i = 0; i < query.timingCount; i++) {
++	LatencyInterval sim_to_gpu_end, simulation, driver_queue, gpu, present;
++	const auto report_count = std::min<size_t>(query.timingCount, reports.size());
++	for (size_t i = 0; i < report_count; ++i) {
+ 		const auto& r = reports[i];
+-		with_present += r.presentEndTimeUs != 0 ? 1u : 0u;
+-		with_gpu += r.gpuRenderEndTimeUs != 0 ? 1u : 0u;
+-		if (r.simStartTimeUs == 0 || r.gpuRenderEndTimeUs < r.simStartTimeUs) {
+-			continue;
+-		}
+-		filled++;
+-		total += r.gpuRenderEndTimeUs - r.simStartTimeUs;
+-		if (r.simEndTimeUs >= r.simStartTimeUs) {
+-			sim += r.simEndTimeUs - r.simStartTimeUs;
+-		}
+-		if (r.gpuRenderStartTimeUs >= r.presentEndTimeUs && r.presentEndTimeUs != 0) {
+-			queue += r.gpuRenderStartTimeUs - r.presentEndTimeUs;
+-		}
+-		if (r.gpuRenderEndTimeUs >= r.gpuRenderStartTimeUs && r.gpuRenderStartTimeUs != 0) {
+-			gpu += r.gpuRenderEndTimeUs - r.gpuRenderStartTimeUs;
+-		}
++		sim_to_gpu_end.Record(r.simStartTimeUs, r.gpuRenderEndTimeUs);
++		simulation.Record(r.simStartTimeUs, r.simEndTimeUs);
++		driver_queue.Record(r.osRenderQueueStartTimeUs, r.osRenderQueueEndTimeUs);
++		gpu.Record(r.gpuRenderStartTimeUs, r.gpuRenderEndTimeUs);
++		present.Record(r.presentStartTimeUs, r.presentEndTimeUs);
+ 	}
+ 	const auto sleeps = s.sleeps.exchange(0, std::memory_order_relaxed);
+ 	const auto sleep_us = s.sleep_us.exchange(0, std::memory_order_relaxed);
+-	const double d = static_cast<double>(filled == 0 ? 1 : filled);
+-	std::printf("LowLatency 10s: driver reports %u (present times %llu, GPU times %llu, full %llu), "
+-	            "sim start -> GPU end "
+-	            "%.2f ms, guest frame %.2f ms, present -> GPU start %.2f ms, GPU %.2f ms | sleeps "
++	std::printf("LowLatency 10s: driver reports %zu | sim start -> GPU end %s, "
++	            "guest simulation %s, OS render queue %s, GPU %s, present call %s | sleeps "
+ 	            "%llu avg %.2f ms, %llu timeouts | presents with ID %llu | flip packets %llu, frames guest %llu CP %llu\n",
+-	            query.timingCount, static_cast<unsigned long long>(with_present),
+-	            static_cast<unsigned long long>(with_gpu), static_cast<unsigned long long>(filled),
+-	            static_cast<double>(total) / d / 1000.0, static_cast<double>(sim) / d / 1000.0,
+-	            static_cast<double>(queue) / d / 1000.0, static_cast<double>(gpu) / d / 1000.0,
++	            report_count, Describe(sim_to_gpu_end).c_str(), Describe(simulation).c_str(),
++	            Describe(driver_queue).c_str(), Describe(gpu).c_str(), Describe(present).c_str(),
+ 	            static_cast<unsigned long long>(sleeps),
+ 	            sleeps == 0 ? 0.0 : static_cast<double>(sleep_us) / static_cast<double>(sleeps) / 1000.0,
+ 	            static_cast<unsigned long long>(s.sleep_timeouts.exchange(0)),
+diff --git a/tests/LatencyIntervalTests.cpp b/tests/LatencyIntervalTests.cpp
+new file mode 100644
+index 0000000..52f9347
+--- /dev/null
++++ b/tests/LatencyIntervalTests.cpp
+@@ -0,0 +1,33 @@
++#include "graphics/presentation/window/latencyInterval.h"
++
++#include <cstdio>
++
++using Libs::Graphics::LowLatency::LatencyInterval;
++
++int main() {
++	LatencyInterval simulation, gpu;
++	simulation.Record(1000, 3000);
++	simulation.Record(0, 5000);
++	simulation.Record(20000, 0);
++	simulation.Record(20000, 19000);
++	gpu.Record(3000, 9000);
++	gpu.Record(11000, 13000);
++	if (simulation.samples != 1 || simulation.AverageMs() != 2.0 ||
++	    gpu.samples != 2 || gpu.AverageMs() != 4.0) {
++		std::fprintf(stderr, "LatencyIntervalTests: failed: average used an invalid sample or another interval's sample count\n");
++		return 1;
++	}
++
++	LatencyInterval present;
++	present.Record(0, 0);
++	if (present.AverageMs().has_value()) {
++		std::fprintf(stderr, "LatencyIntervalTests: failed: missing timestamps were reported as a duration\n");
++		return 1;
++	}
++	present.Record(14000, 14000);
++	if (present.samples != 1 || present.AverageMs() != 0.0) {
++		std::fprintf(stderr, "LatencyIntervalTests: failed: equal valid timestamps should report zero duration\n");
++		return 1;
++	}
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
