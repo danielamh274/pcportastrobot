@@ -1,0 +1,628 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 04:39:14 -0300
+Subject: [PATCH] feat(dlss): selectable render preset and cached evaluation
+ image views
+
+Add ASTROHYBRID_DLSS_PRESET=default|E|F|J|K|L|M (default: NGX default) to pass official NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_* values (e.g. Transformer presets J/K) before NGX DLSS feature creation. Add opt-in ASTROHYBRID_UPSCALER_VIEW_CACHE=1 (default 0) using an ABA-safe ImageId-generation-keyed VkImageView LRU cache across TryDlssUpscale, TagFrameGen, and TryXessUpscale to avoid creating and defer-destroying 4-6 VkImageViews per frame.
+---
+ CMakeLists.txt                                |   5 +
+ src/graphics/host_gpu/renderer/dlss.cpp       | 113 +++++++++---
+ src/graphics/host_gpu/renderer/dlss.h         |   5 +-
+ .../host_gpu/renderer/upscalerViewCache.h     | 174 ++++++++++++++++++
+ src/graphics/host_gpu/renderer/xess.cpp       |  49 +++--
+ tests/UpscalerViewCacheTests.cpp              |  92 +++++++++
+ 6 files changed, 401 insertions(+), 37 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/upscalerViewCache.h
+ create mode 100644 tests/UpscalerViewCacheTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..acde131 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1091,6 +1091,10 @@ add_executable(occlusion_query_state_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/O
+ target_include_directories(occlusion_query_state_tests PRIVATE ${inc_headers})
+ add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_tests>)
+ 
++add_executable(upscaler_view_cache_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UpscalerViewCacheTests.cpp")
++target_include_directories(upscaler_view_cache_tests PRIVATE ${inc_headers})
++add_test(NAME upscaler_view_cache COMMAND $<TARGET_FILE:upscaler_view_cache_tests>)
++
+ # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
+ add_executable(binding_path_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
+@@ -2469,6 +2473,7 @@ if(BUILD_TESTING)
+ 		lod_stats_report_tests
+ 		occlusion_pairs_tests
+ 		occlusion_query_state_tests
++		upscaler_view_cache_tests
+ 		game_patch_filter_tests
+ 		u59_preset_tests
+ 		lru_cache_tests
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index a798a5c..9af9c71 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/dlss.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/upscalerViewCache.h"
+ #include "graphics/host_gpu/renderer/xess.h"
+ 
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+@@ -213,14 +214,18 @@ struct DepthPair {
+ };
+ 
+ struct State {
+-	uint64_t pass_hash = 0x2936e5eca99d75e7ull;
+-	float    jitter_sign = 1.0f;
+-	bool     depth_inverted = false;
+-	int      quality = 0; // 0 quality, 1 balanced, 2 performance, 3 dlaa
++	uint64_t    pass_hash      = 0x2936e5eca99d75e7ull;
++	float       jitter_sign    = 1.0f;
++	bool        depth_inverted = false;
++	bool        view_cache_on  = false;
++	int         quality        = 0; // 0 quality, 1 balanced, 2 performance, 3 dlaa
++	uint32_t    render_preset  = 0; // 0 default, 10 J, 11 K, 12 L, 13 M (nvsdk_ngx_defs.h)
++	const char* preset_name    = "default";
+ 	std::array<DepthPair, 16> depth_pairs {};
+ 	uint32_t depth_next = 0;
+ 	bool     init_tried = false;
+ 	bool     ready      = false;
++	UpscalerView::ImageViewCache<vk::ImageView, vk::Image, vk::Format, vk::ImageAspectFlags> view_cache;
+ #if KYTY_NGX
+ 	NVSDK_NGX_Parameter* params = nullptr;
+ 	// One DLSS feature per output size (TryDlssUpscale).
+@@ -262,6 +267,17 @@ State& Get() {
+ 			            : std::strcmp(value, "dlaa") == 0        ? 3
+ 			                                                     : 0;
+ 		}
++		// ASTROHYBRID_DLSS_PRESET=default|E|F|J|K|L|M (default: NGX default): render preset hint.
++		if (const char* value = std::getenv("ASTROHYBRID_DLSS_PRESET"); value != nullptr && value[0] != '\0') {
++			if (!UpscalerView::ParseDlssRenderPreset(value, s.render_preset, s.preset_name)) {
++				std::printf("DLSS: unrecognised ASTROHYBRID_DLSS_PRESET='%s', using default\n", value);
++			}
++		}
++		// ASTROHYBRID_UPSCALER_VIEW_CACHE=1 (default 0): reuse ABA-safe cached VkImageViews for
++		// DLSS/DLSS-G/XeSS instead of creating and defer-destroying views every frame.
++		if (const char* value = std::getenv("ASTROHYBRID_UPSCALER_VIEW_CACHE"); value != nullptr) {
++			s.view_cache_on = std::strcmp(value, "1") == 0;
++		}
+ 		return s;
+ 	}();
+ 	return state;
+@@ -394,8 +410,28 @@ void RenderExecutor::TagFrameGen(CommandBuffer& buffer, PreparedBindings& pixel)
+ 		           ? view
+ 		           : vk::ImageView {};
+ 	};
+-	const std::array<vk::ImageView, 2> views {make_view(depth, vk::ImageAspectFlagBits::eDepth),
+-	                                          make_view(mv, vk::ImageAspectFlagBits::eColor)};
++	const auto acquire_view = [&](ImageId id, const Image& image, vk::ImageAspectFlags aspect) {
++		if (!s.view_cache_on) {
++			return make_view(image, aspect);
++		}
++		using Key = decltype(s.view_cache)::Key;
++		return s.view_cache.Acquire(
++		    Key {id.index, id.generation, image.backing.image, image.backing.format, aspect},
++		    [&](uint32_t idx, uint32_t gen, vk::Image img) {
++			    const auto* live = cache.m_slot_images.try_get(ImageId {idx, gen});
++			    return live != nullptr && live->backing.image == img;
++		    },
++		    [&]() { return make_view(image, aspect); },
++		    [&](vk::ImageView old_view) {
++			    if (old_view) {
++				    m_context.GetCommandScheduler().DeferOperation(
++				        [device, old_view]() { device.destroyImageView(old_view); });
++			    }
++		    });
++	};
++	const std::array<vk::ImageView, 2> views {
++	    acquire_view(depth_id, depth, vk::ImageAspectFlagBits::eDepth),
++	    acquire_view(mv_id, mv, vk::ImageAspectFlagBits::eColor)};
+ 	const auto input = [](const Image& image, vk::ImageView view) {
+ 		FrameGen::ImageInput in;
+ 		in.image  = static_cast<VkImage>(image.backing.image);
+@@ -413,13 +449,15 @@ void RenderExecutor::TagFrameGen(CommandBuffer& buffer, PreparedBindings& pixel)
+ 		                         input(mv, views[1]), jitter_uv, in_w, in_h);
+ 	}
+ 	buffer.ForgetBoundState();
+-	m_context.GetCommandScheduler().DeferOperation([device, views]() {
+-		for (const auto view: views) {
+-			if (view) {
+-				device.destroyImageView(view);
++	if (!s.view_cache_on) {
++		m_context.GetCommandScheduler().DeferOperation([device, views]() {
++			for (const auto view: views) {
++				if (view) {
++					device.destroyImageView(view);
++				}
+ 			}
+-		}
+-	});
++		});
++	}
+ }
+ 
+ namespace {
+@@ -684,6 +722,9 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		                              NVSDK_NGX_DLSS_Feature_Flags_MVJittered |
+ 		                              NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
+ 		                              (s.depth_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0);
++		if (s.render_preset != 0) {
++			NVSDK_NGX_Parameter_SetUI(s.params, UpscalerView::DlssPresetHintKey(s.quality), s.render_preset);
++		}
+ 		NVSDK_NGX_Handle* created = nullptr;
+ 		const auto result = NGX_VULKAN_CREATE_DLSS_EXT(static_cast<VkCommandBuffer>(cmd), 1, 1,
+ 		                                               &created, s.params, &create);
+@@ -701,8 +742,8 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		slot->out_w   = out_w;
+ 		slot->out_h   = out_h;
+ 		std::printf("DLSS: Super Resolution feature created, up to %ux%u -> %ux%u, preset family %d, "
+-		            "depth inverted %d, jitter sign %+.0f\n",
+-		            max_w, max_h, out_w, out_h, s.quality, s.depth_inverted ? 1 : 0,
++		            "render preset %s, depth inverted %d, jitter sign %+.0f\n",
++		            max_w, max_h, out_w, out_h, s.quality, s.preset_name, s.depth_inverted ? 1 : 0,
+ 		            static_cast<double>(s.jitter_sign));
+ 		std::fflush(stdout);
+ 	}
+@@ -722,7 +763,8 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	            vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite, {},
+ 	            cmd);
+ 
+-	// Views for this evaluation, destroyed once the command buffer completed.
++	// Views for this evaluation (cached per ImageId when ASTROHYBRID_UPSCALER_VIEW_CACHE=1, else
++	// created per frame and destroyed once the command buffer completes).
+ 	const auto device = graphics.device;
+ 	std::array<vk::ImageView, 4> views {};
+ 	const auto make_view = [&](const Image& image, vk::ImageAspectFlags aspect) {
+@@ -736,10 +778,29 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		           ? view
+ 		           : vk::ImageView {};
+ 	};
+-	views[0] = make_view(color, vk::ImageAspectFlagBits::eColor);
+-	views[1] = make_view(mv, vk::ImageAspectFlagBits::eColor);
+-	views[2] = make_view(depth, vk::ImageAspectFlagBits::eDepth);
+-	views[3] = make_view(out, vk::ImageAspectFlagBits::eColor);
++	const auto acquire_view = [&](ImageId id, const Image& image, vk::ImageAspectFlags aspect) {
++		if (!s.view_cache_on) {
++			return make_view(image, aspect);
++		}
++		using Key = decltype(s.view_cache)::Key;
++		return s.view_cache.Acquire(
++		    Key {id.index, id.generation, image.backing.image, image.backing.format, aspect},
++		    [&](uint32_t idx, uint32_t gen, vk::Image img) {
++			    const auto* live = cache.m_slot_images.try_get(ImageId {idx, gen});
++			    return live != nullptr && live->backing.image == img;
++		    },
++		    [&]() { return make_view(image, aspect); },
++		    [&](vk::ImageView old_view) {
++			    if (old_view) {
++				    m_context.GetCommandScheduler().DeferOperation(
++				        [device, old_view]() { device.destroyImageView(old_view); });
++			    }
++		    });
++	};
++	views[0] = acquire_view(color_id, color, vk::ImageAspectFlagBits::eColor);
++	views[1] = acquire_view(mv_id, mv, vk::ImageAspectFlagBits::eColor);
++	views[2] = acquire_view(depth_id, depth, vk::ImageAspectFlagBits::eDepth);
++	views[3] = acquire_view(output, out, vk::ImageAspectFlagBits::eColor);
+ 	const auto resource = [&](const Image& image, vk::ImageView view, vk::ImageAspectFlags aspect,
+ 	                          bool write) {
+ 		const VkImageSubresourceRange range {static_cast<VkImageAspectFlags>(aspect), 0, 1, 0, 1};
+@@ -771,13 +832,15 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	const auto result =
+ 	    NGX_VULKAN_EVALUATE_DLSS_EXT(static_cast<VkCommandBuffer>(cmd), slot->feature, s.params, &eval);
+ 	buffer.ForgetBoundState();
+-	m_context.GetCommandScheduler().DeferOperation([device, views]() {
+-		for (const auto view: views) {
+-			if (view) {
+-				device.destroyImageView(view);
++	if (!s.view_cache_on) {
++		m_context.GetCommandScheduler().DeferOperation([device, views]() {
++			for (const auto view: views) {
++				if (view) {
++					device.destroyImageView(view);
++				}
+ 			}
+-		}
+-	});
++		});
++	}
+ 	if (NVSDK_NGX_FAILED(result)) {
+ 		static std::atomic<uint32_t> logged {0};
+ 		if (logged.fetch_add(1) < 8) {
+diff --git a/src/graphics/host_gpu/renderer/dlss.h b/src/graphics/host_gpu/renderer/dlss.h
+index b8606f6..02ee28d 100644
+--- a/src/graphics/host_gpu/renderer/dlss.h
++++ b/src/graphics/host_gpu/renderer/dlss.h
+@@ -28,7 +28,10 @@
+ // it free: run with ASTROHYBRID_CUDA_HOLE=1 (AnyPS5 libc, 0xDC00000000-0xEC00000000), otherwise
+ // device creation fails with the extension (ASTROHYBRID_DLSS_PROBE=1 reports it).
+ // Options: ASTROHYBRID_DLSS_QUALITY=quality|balanced|performance|dlaa (the DLSS preset family;
+-// default quality); ASTROHYBRID_DLSS_JITTER_SIGN=1|-1 (default 1); ASTROHYBRID_DLSS_DEPTH_INVERTED=1|0
++// default quality); ASTROHYBRID_DLSS_PRESET=default|E|F|J|K|L|M (NGX render preset hint, e.g. K
++// for the DLSS 4 transformer model; default: NGX default); ASTROHYBRID_UPSCALER_VIEW_CACHE=1
++// (default 0: cache Vulkan ImageViews across evaluations instead of creating/destroying them each
++// frame); ASTROHYBRID_DLSS_JITTER_SIGN=1|-1 (default 1); ASTROHYBRID_DLSS_DEPTH_INVERTED=1|0
+ // (default 0: the game's projection maps the near plane to depth 0); ASTROHYBRID_DLSS_PATH: the folder holding nvngx_dlss.dll.
+ // One "DLSS 10s:" console line every 10 s with evaluations and fallbacks by reason.
+ namespace Libs::Graphics::Dlss {
+diff --git a/src/graphics/host_gpu/renderer/upscalerViewCache.h b/src/graphics/host_gpu/renderer/upscalerViewCache.h
+new file mode 100644
+index 0000000..82266f4
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/upscalerViewCache.h
+@@ -0,0 +1,174 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERVIEWCACHE_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERVIEWCACHE_H_
++
++#include <array>
++#include <cctype>
++#include <cstdint>
++#include <cstring>
++#include <string>
++
++namespace Libs::Graphics::UpscalerView {
++
++// Official NVSDK_NGX_DLSS_Hint_Render_Preset numeric values (nvsdk_ngx_defs.h):
++//   0 = Default, 1..4 = A..D (legacy), 5 = E, 6 = F, 10 = J (Transformer), 11 = K (Transformer),
++//   12 = L (Ultra Perf), 13 = M (Perf).
++// Returns false if `value` is unrecognized (leaves out_preset=0, out_name="default").
++[[nodiscard]] inline bool ParseDlssRenderPreset(const char* value, uint32_t& out_preset,
++                                                const char*& out_name) noexcept {
++	out_preset = 0;
++	out_name   = "default";
++	if (value == nullptr || value[0] == '\0') {
++		return true;
++	}
++	std::string norm;
++	for (const char* p = value; *p != '\0'; ++p) {
++		if (*p == ' ' || *p == '\t' || *p == '-' || *p == '_') {
++			continue;
++		}
++		norm.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(*p))));
++	}
++	if (norm.rfind("PRESET", 0) == 0 && norm.size() > 6) {
++		norm.erase(0, 6);
++	}
++	if (norm == "DEFAULT" || norm == "AUTO" || norm == "0") {
++		return true;
++	}
++	struct Entry {
++		const char* name;
++		uint32_t    id;
++	};
++	constexpr std::array<Entry, 10> kPresets {{
++	    {"A", 1}, {"B", 2}, {"C", 3}, {"D", 4}, {"E", 5},
++	    {"F", 6}, {"J", 10}, {"K", 11}, {"L", 12}, {"M", 13},
++	}};
++	for (const auto& entry: kPresets) {
++		if (norm == entry.name) {
++			out_preset = entry.id;
++			out_name   = entry.name;
++			return true;
++		}
++	}
++	return false;
++}
++
++// Matching NGX parameter key for the active perf/quality family (nvsdk_ngx_defs.h).
++// quality: 0 = Quality, 1 = Balanced, 2 = Performance, 3 = DLAA.
++[[nodiscard]] inline const char* DlssPresetHintKey(int quality) noexcept {
++	switch (quality) {
++		case 1: return "DLSS.Hint.Render.Preset.Balanced";
++		case 2: return "DLSS.Hint.Render.Preset.Performance";
++		case 3: return "DLSS.Hint.Render.Preset.DLAA";
++		default: return "DLSS.Hint.Render.Preset.Quality";
++	}
++}
++
++// ABA-safe fixed-capacity LRU cache of 2D image views keyed by (SlotId index+generation,
++// VkImage handle, format, aspect). Eliminates per-frame vkCreateImageView / vkDestroyImageView
++// and CommandScheduler::DeferOperation heap allocations on the CP hot path while safely retiring
++// views whose backing TextureCache slot was erased or replaced.
++template <typename ViewHandle, typename ImageHandle, typename FormatType, typename AspectType,
++          size_t Capacity = 32>
++class ImageViewCache {
++public:
++	struct Key {
++		uint32_t    slot_index      = 0xffffffffu;
++		uint32_t    slot_generation = 0;
++		ImageHandle image {};
++		FormatType  format {};
++		AspectType  aspect {};
++
++		[[nodiscard]] bool operator==(const Key& rhs) const noexcept {
++			return slot_index == rhs.slot_index && slot_generation == rhs.slot_generation &&
++			       image == rhs.image && format == rhs.format && aspect == rhs.aspect;
++		}
++	};
++
++	struct Stats {
++		uint64_t hits      = 0;
++		uint64_t misses    = 0;
++		uint64_t pruned    = 0;
++		uint64_t evictions = 0;
++	};
++
++	template <typename IsAliveFn, typename CreateFn, typename DeferDestroyFn>
++	[[nodiscard]] ViewHandle Acquire(const Key& key, IsAliveFn&& is_alive, CreateFn&& create_view,
++	                                 DeferDestroyFn&& defer_destroy) {
++		for (auto& entry: m_entries) {
++			if (entry.occupied && entry.key == key) {
++				entry.last_use = ++m_clock;
++				m_stats.hits++;
++				return entry.view;
++			}
++		}
++		m_stats.misses++;
++		// Prune entries whose TextureCache slot was erased or whose VkImage changed before
++		// considering LRU eviction.
++		Entry* free_slot = nullptr;
++		for (auto& entry: m_entries) {
++			if (entry.occupied &&
++			    !is_alive(entry.key.slot_index, entry.key.slot_generation, entry.key.image)) {
++				defer_destroy(entry.view);
++				entry = Entry {};
++				m_stats.pruned++;
++			}
++			if (!entry.occupied && free_slot == nullptr) {
++				free_slot = &entry;
++			}
++		}
++		const ViewHandle view = create_view();
++		if (!view) {
++			return ViewHandle {};
++		}
++		if (free_slot == nullptr) {
++			free_slot = &m_entries[0];
++			for (auto& entry: m_entries) {
++				if (entry.last_use < free_slot->last_use) {
++					free_slot = &entry;
++				}
++			}
++			defer_destroy(free_slot->view);
++			m_stats.evictions++;
++		}
++		free_slot->occupied = true;
++		free_slot->key      = key;
++		free_slot->view     = view;
++		free_slot->last_use = ++m_clock;
++		return view;
++	}
++
++	template <typename DeferDestroyFn>
++	void Clear(DeferDestroyFn&& defer_destroy) {
++		for (auto& entry: m_entries) {
++			if (entry.occupied) {
++				defer_destroy(entry.view);
++				entry = Entry {};
++			}
++		}
++	}
++
++	[[nodiscard]] const Stats& GetStats() const noexcept { return m_stats; }
++	[[nodiscard]] size_t       LiveCount() const noexcept {
++		size_t count = 0;
++		for (const auto& entry: m_entries) {
++			if (entry.occupied) {
++				count++;
++			}
++		}
++		return count;
++	}
++
++private:
++	struct Entry {
++		bool       occupied = false;
++		Key        key {};
++		ViewHandle view {};
++		uint64_t   last_use = 0;
++	};
++	std::array<Entry, Capacity> m_entries {};
++	uint64_t                    m_clock = 0;
++	Stats                       m_stats {};
++};
++
++} // namespace Libs::Graphics::UpscalerView
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERVIEWCACHE_H_
+diff --git a/src/graphics/host_gpu/renderer/xess.cpp b/src/graphics/host_gpu/renderer/xess.cpp
+index 1d9cca8..d470387 100644
+--- a/src/graphics/host_gpu/renderer/xess.cpp
++++ b/src/graphics/host_gpu/renderer/xess.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/xess.h"
+ 
+ #include "common/threads.h"
++#include "graphics/host_gpu/renderer/upscalerViewCache.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+@@ -221,7 +222,9 @@ struct State {
+ 	bool     depth_inverted = false;
+ 	int      quality        = 0; // 0: auto, else xess_quality_settings_t
+ 	bool     log            = false;
++	bool     view_cache_on  = false;
+ 	uint32_t init_flags     = 0;
++	UpscalerView::ImageViewCache<vk::ImageView, vk::Image, vk::Format, vk::ImageAspectFlags> view_cache;
+ 
+ 	// Created at device creation (OnDeviceReady) with its pipeline build started; the first size
+ 	// takes it over.
+@@ -270,6 +273,9 @@ State& Get() {
+ 		if (const char* value = std::getenv("ASTROHYBRID_XESS_LOG"); value != nullptr) {
+ 			s.log = std::strcmp(value, "1") == 0;
+ 		}
++		if (const char* value = std::getenv("ASTROHYBRID_UPSCALER_VIEW_CACHE"); value != nullptr) {
++			s.view_cache_on = std::strcmp(value, "1") == 0;
++		}
+ 		// HDR colour (the default), low-resolution motion vectors that include the jitter, auto
+ 		// exposure: as DLSS is created for this pass (dlss.cpp).
+ 		s.init_flags = XESS_INIT_FLAG_JITTERED_MV | XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE |
+@@ -908,7 +914,7 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	            vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite, {},
+ 	            cmd);
+ 
+-	// Views for this execution, destroyed once the command buffer completed.
++	// Views for this execution (cached per ImageId when ASTROHYBRID_UPSCALER_VIEW_CACHE=1).
+ 	const auto                   device = graphics.device;
+ 	std::array<vk::ImageView, 4> views {};
+ 	const auto make_view = [&](const Image& image, vk::ImageAspectFlags aspect) {
+@@ -921,10 +927,29 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		return device.createImageView(&view_info, nullptr, &view) == vk::Result::eSuccess ? view
+ 		                                                                                   : vk::ImageView {};
+ 	};
+-	views[0] = make_view(color, vk::ImageAspectFlagBits::eColor);
+-	views[1] = make_view(mv, vk::ImageAspectFlagBits::eColor);
+-	views[2] = make_view(depth, vk::ImageAspectFlagBits::eDepth);
+-	views[3] = make_view(out, vk::ImageAspectFlagBits::eColor);
++	const auto acquire_view = [&](ImageId id, const Image& image, vk::ImageAspectFlags aspect) {
++		if (!s.view_cache_on) {
++			return make_view(image, aspect);
++		}
++		using Key = decltype(s.view_cache)::Key;
++		return s.view_cache.Acquire(
++		    Key {id.index, id.generation, image.backing.image, image.backing.format, aspect},
++		    [&](uint32_t idx, uint32_t gen, vk::Image img) {
++			    const auto* live = cache.m_slot_images.try_get(ImageId {idx, gen});
++			    return live != nullptr && live->backing.image == img;
++		    },
++		    [&]() { return make_view(image, aspect); },
++		    [&](vk::ImageView old_view) {
++			    if (old_view) {
++				    m_context.GetCommandScheduler().DeferOperation(
++				        [device, old_view]() { device.destroyImageView(old_view); });
++			    }
++		    });
++	};
++	views[0] = acquire_view(color_id, color, vk::ImageAspectFlagBits::eColor);
++	views[1] = acquire_view(mv_id, mv, vk::ImageAspectFlagBits::eColor);
++	views[2] = acquire_view(depth_id, depth, vk::ImageAspectFlagBits::eDepth);
++	views[3] = acquire_view(output, out, vk::ImageAspectFlagBits::eColor);
+ 	const auto resource = [](const Image& image, vk::ImageView view, vk::ImageAspectFlags aspect) {
+ 		xess_vk_image_view_info info {};
+ 		info.imageView        = static_cast<VkImageView>(view);
+@@ -963,13 +988,15 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		}
+ 	}
+ 	buffer.ForgetBoundState();
+-	m_context.GetCommandScheduler().DeferOperation([device, views]() {
+-		for (const auto view: views) {
+-			if (view) {
+-				device.destroyImageView(view);
++	if (!s.view_cache_on) {
++		m_context.GetCommandScheduler().DeferOperation([device, views]() {
++			for (const auto view: views) {
++				if (view) {
++					device.destroyImageView(view);
++				}
+ 			}
+-		}
+-	});
++		});
++	}
+ 	if (!execute_ok) {
+ 		// The layouts changed, nothing was written: the game's pass still draws the output.
+ 		return Fail(s, Fallback::ExecuteFailed);
+diff --git a/tests/UpscalerViewCacheTests.cpp b/tests/UpscalerViewCacheTests.cpp
+new file mode 100644
+index 0000000..5532122
+--- /dev/null
++++ b/tests/UpscalerViewCacheTests.cpp
+@@ -0,0 +1,92 @@
++#include "graphics/host_gpu/renderer/upscalerViewCache.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++using namespace Libs::Graphics::UpscalerView;
++
++void Require(bool cond, const char* msg) {
++	if (!cond) {
++		std::fprintf(stderr, "FAIL: %s\n", msg);
++		std::exit(1);
++	}
++}
++
++void TestPresetParsing() {
++	uint32_t    id   = 99;
++	const char* name = nullptr;
++	Require(ParseDlssRenderPreset(nullptr, id, name) && id == 0 && std::strcmp(name, "default") == 0,
++	        "null -> default");
++	Require(ParseDlssRenderPreset("k", id, name) && id == 11 && std::strcmp(name, "K") == 0,
++	        "lowercase k -> 11");
++	Require(ParseDlssRenderPreset("preset_j", id, name) && id == 10 && std::strcmp(name, "J") == 0,
++	        "preset_j -> 10");
++	Require(ParseDlssRenderPreset("M", id, name) && id == 13 && std::strcmp(name, "M") == 0,
++	        "M -> 13");
++	Require(ParseDlssRenderPreset("L", id, name) && id == 12 && std::strcmp(name, "L") == 0,
++	        "L -> 12");
++	Require(ParseDlssRenderPreset("E", id, name) && id == 5 && std::strcmp(name, "E") == 0,
++	        "E -> 5");
++	Require(!ParseDlssRenderPreset("bogus", id, name) && id == 0 && std::strcmp(name, "default") == 0,
++	        "unknown returns false and falls back to default");
++	Require(std::strcmp(DlssPresetHintKey(0), "DLSS.Hint.Render.Preset.Quality") == 0, "quality key");
++	Require(std::strcmp(DlssPresetHintKey(3), "DLSS.Hint.Render.Preset.DLAA") == 0, "dlaa key");
++}
++
++void TestViewCacheHitAndAbaSafety() {
++	ImageViewCache<uint64_t, uint64_t, uint32_t, uint32_t, 4> cache;
++	uint64_t              next_view = 100;
++	std::vector<uint64_t> destroyed;
++
++	// Live table: slot 1 gen 1 -> image 0xA000.
++	uint32_t live_gen_slot1 = 1;
++	uint64_t live_img_slot1 = 0xA000;
++	const auto is_alive = [&](uint32_t idx, uint32_t gen, uint64_t img) {
++		if (idx == 1) {
++			return gen == live_gen_slot1 && img == live_img_slot1;
++		}
++		return true;
++	};
++	const auto create = [&]() { return ++next_view; };
++	const auto destroy = [&](uint64_t v) { destroyed.push_back(v); };
++
++	using Key = decltype(cache)::Key;
++	const auto v1 = cache.Acquire(Key {1, 1, 0xA000, 97, 1}, is_alive, create, destroy);
++	const auto v2 = cache.Acquire(Key {1, 1, 0xA000, 97, 1}, is_alive, create, destroy);
++	Require(v1 == v2 && v1 == 101, "identical key returns cached view");
++	Require(cache.GetStats().hits == 1 && cache.GetStats().misses == 1, "1 hit, 1 miss");
++
++	// Same VkImage pointer 0xA000 reused by the driver after slot 1 was erased (generation 2):
++	// must NOT hit the old view, and must prune + defer-destroy the stale view!
++	live_gen_slot1 = 2;
++	const auto v3  = cache.Acquire(Key {1, 2, 0xA000, 97, 1}, is_alive, create, destroy);
++	Require(v3 != v1 && v3 == 102, "ABA generation change creates fresh view");
++	Require(destroyed.size() == 1 && destroyed[0] == v1, "stale view deferred for destruction");
++	Require(cache.GetStats().pruned == 1, "pruned count incremented");
++
++	// Aspect difference on same image gets distinct view.
++	const auto v4 = cache.Acquire(Key {1, 2, 0xA000, 97, 2}, is_alive, create, destroy);
++	Require(v4 != v3 && cache.LiveCount() == 2, "distinct aspect cached separately");
++
++	// Fill capacity (4) and force LRU eviction.
++	(void)cache.Acquire(Key {2, 1, 0xB000, 97, 1}, is_alive, create, destroy);
++	(void)cache.Acquire(Key {3, 1, 0xC000, 97, 1}, is_alive, create, destroy);
++	// Touch v3 so v4 becomes LRU.
++	Require(cache.Acquire(Key {1, 2, 0xA000, 97, 1}, is_alive, create, destroy) == v3, "touch v3");
++	const auto v7 = cache.Acquire(Key {4, 1, 0xD000, 97, 1}, is_alive, create, destroy);
++	Require(v7 != 0 && cache.GetStats().evictions == 1, "LRU eviction occurred");
++	Require(destroyed.size() == 2 && destroyed[1] == v4, "LRU victim v4 was evicted");
++}
++
++} // namespace
++
++int main() {
++	TestPresetParsing();
++	TestViewCacheHitAndAbaSafety();
++	std::printf("UpscalerViewCacheTests: all passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
