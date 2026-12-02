@@ -417,6 +417,11 @@ namespace AstroHybrid.App.Services
             // Fullscreen
             env["KYTY_GPU_FULLSCREEN"] = settings.Fullscreen ? "1" : "0";
 
+            // Scaling of the game's 3840x2160 picture to a smaller window or screen (Kyty
+            // presentFilterPolicy.h). Always written, so a value inherited from the environment never
+            // overrides the launcher's choice.
+            env["ASTROHYBRID_PRESENT_FILTER"] = settings.PresentFilterMode;
+
             // Game speed
             // Real-time game speed when enabled and supported by this game version.
             env["ASTROHYBRID_GAME_SPEED"] = (settings.RealSpeed && (features == null || features.RealTimeSpeed)) ? "1" : "0";

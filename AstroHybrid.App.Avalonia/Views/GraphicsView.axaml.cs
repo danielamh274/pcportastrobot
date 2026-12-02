@@ -47,6 +47,16 @@ public partial class GraphicsView : UserControl, IPageRefresh
 
     private static readonly string[] OverlayValues = { "", "fps", "compact", "full" };
 
+    // ASTROHYBRID_PRESENT_FILTER, the same choices and order as the Windows launcher.
+    private static readonly string[] PresentFilterLabels =
+    {
+        "Area (default): averages everything each screen pixel covers",
+        "Bilinear: sharpest, can shimmer (earlier versions)",
+        "Box: softest, removes fine dither patterns",
+    };
+
+    private static readonly string[] PresentFilterValues = { "area", "bilinear", "box" };
+
     private readonly Backend _backend;
     private readonly AppSettings _settings;
     private bool _loading = true;
@@ -61,6 +71,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
 
         FpsBox.ItemsSource = FpsLabels;
         OverlayBox.ItemsSource = OverlayLabels;
+        PresentFilterBox.ItemsSource = PresentFilterLabels;
 
         // Windows-only rows keep the WPF labels and values so the page reads the
         // same; they are disabled and explained underneath.
@@ -147,6 +158,9 @@ public partial class GraphicsView : UserControl, IPageRefresh
 
         var overlayIndex = Array.IndexOf(OverlayValues, _settings.OverlayMode ?? "");
         OverlayBox.SelectedIndex = overlayIndex >= 0 ? overlayIndex : 0;
+
+        var filterIndex = Array.IndexOf(PresentFilterValues, _settings.PresentFilter ?? "");
+        PresentFilterBox.SelectedIndex = filterIndex >= 0 ? filterIndex : 0;
 
         FullscreenBox.IsChecked = _settings.Fullscreen;
         UltrawideBox.IsChecked = _settings.Ultrawide && ultrawideAvailable;
@@ -257,6 +271,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
             : chosen.StartsWith("FSR 4.1.2") ? "fsr4"
             : "";
         _settings.OverlayMode = OverlayBox.SelectedIndex >= 0 ? OverlayValues[OverlayBox.SelectedIndex] : "";
+        _settings.PresentFilter = PresentFilterBox.SelectedIndex >= 0 ? PresentFilterValues[PresentFilterBox.SelectedIndex] : "area";
 
         RayTracingNote.Text = _settings.Lighting == 1
             ? "ON: the base build. Kyty's software ray tracing runs the game's tiled lighting and GI passes (KYTY_RT_SOFTWARE)."

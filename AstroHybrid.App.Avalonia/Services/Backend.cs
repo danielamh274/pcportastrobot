@@ -32,6 +32,8 @@ public sealed class AppSettings
 
     // Graphics
     public string OverlayMode { get; set; } = "";
+    /// <summary>ASTROHYBRID_PRESENT_FILTER: "area" (default), "bilinear" or "box".</summary>
+    public string PresentFilter { get; set; } = "area";
     public bool LowLatency { get; set; }
 
     // Controller
@@ -280,6 +282,10 @@ public sealed class Backend
             arguments.Add("ASTROHYBRID_OVERLAY");
             arguments.Add(settings.OverlayMode);
         }
+        // Always written, like the Windows launcher: an inherited value never overrides the choice.
+        arguments.Add("--env");
+        arguments.Add("ASTROHYBRID_PRESENT_FILTER");
+        arguments.Add(settings.PresentFilter is "bilinear" or "box" ? settings.PresentFilter : "area");
         if (settings.GpuIndex >= 0)
         {
             arguments.Add("--env");

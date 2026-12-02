@@ -53,6 +53,7 @@
     <Compile Include="ControllerDetectorTests.cs" />
     <Compile Include="AsyncStagingTests.cs" />
     <Compile Include="UpscalerRecommendationTests.cs" />
+    <Compile Include="PresentFilterSettingsTests.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\AstroHybrid.App\AstroHybrid.App.csproj">

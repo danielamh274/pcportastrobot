@@ -146,6 +146,19 @@
                         </Grid>
                         <TextBlock Text="{Binding GpuNote}" Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
 
+                        <!-- How the game's 3840x2160 picture is shrunk to the window (ASTROHYBRID_PRESENT_FILTER). -->
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Style="{StaticResource BodyTextStyle}" Text="Downscaling" VerticalAlignment="Center" Width="150"/>
+                            <ComboBox Grid.Column="1"
+                                      ItemsSource="{Binding PresentFilterLabels}" SelectedIndex="{Binding PresentFilterIndex}"
+                                      Style="{StaticResource ModernComboBoxStyle}" HorizontalAlignment="Left" Width="400"/>
+                        </Grid>
+                        <TextBlock Text="{Binding PresentFilterNote}" Style="{StaticResource MutedTextStyle}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+
                         <CheckBox Content="VSync (no tearing; may add a little input delay)"
                                   IsChecked="{Binding VSync}" IsEnabled="{Binding IsVSyncAvailable}"
                                   Style="{StaticResource ModernCheckBoxStyle}" Margin="0,12,0,0"/>

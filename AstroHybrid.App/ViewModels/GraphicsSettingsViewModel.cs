@@ -578,6 +578,35 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
+        // Downscaling of the game's 3840x2160 picture to a smaller window or screen
+        // (AppSettings.PresentFilterValues order).
+        public static readonly string[] PresentFilterChoices =
+        {
+            "Area (default): averages everything each screen pixel covers",
+            "Bilinear: sharpest, can shimmer (earlier versions)",
+            "Box: softest, removes fine dither patterns"
+        };
+
+        public string[] PresentFilterLabels => PresentFilterChoices;
+
+        public int PresentFilterIndex
+        {
+            get => _mainViewModel.Settings.PresentFilter;
+            set
+            {
+                if (_mainViewModel.Settings.PresentFilter != value)
+                {
+                    _mainViewModel.Settings.PresentFilter = value;
+                    OnPropertyChanged();
+                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+        }
+
+        public string PresentFilterNote =>
+            "Used when the window or screen is smaller than the game's 3840x2160 picture, e.g. 2560x1440 or 3440x1440 " +
+            "(1920x1080 is an exact half and looks the same with every choice). It does not change the render resolution.";
+
         // Computed properties for UI state
         public bool IsFrameGenAvailable => _mainViewModel.HardwareInfo?.SupportsFrameGeneration == true && _mainViewModel.Settings.Upscale == 1;
 
