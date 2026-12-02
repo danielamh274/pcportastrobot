@@ -1,0 +1,338 @@
+From 8ab17856670d0bcae469209c6fff1dbee1c32d68 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 19:30:24 -0300
+Subject: [PATCH] Backport int22 KYTY_DMA_BARRIER_BATCH for Buffer::Fill and
+ Buffer::CopyFrom
+
+---
+ CMakeLists.txt                                |  7 ++
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 10 ++-
+ .../host_gpu/renderer/cache/dmaBarrierBatch.h | 34 +++++++++
+ .../host_gpu/renderer/cache/streamBuffer.cpp  | 66 +++++++++++++++--
+ .../host_gpu/renderer/cache/streamBuffer.h    |  9 ++-
+ tests/DmaBarrierBatchTests.cpp                | 73 +++++++++++++++++++
+ 6 files changed, 188 insertions(+), 11 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/cache/dmaBarrierBatch.h
+ create mode 100644 tests/DmaBarrierBatchTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..c74f6cf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -842,6 +842,11 @@ add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCom
+ target_link_libraries(device_compat_tests Vulkan::Headers)
+ target_include_directories(device_compat_tests PRIVATE ${inc_headers})
+ 
++# KYTY_DMA_BARRIER_BATCH: Sync2 buffer barrier conversion (graphics/host_gpu/renderer/cache/dmaBarrierBatch.h).
++add_executable(dma_barrier_batch_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DmaBarrierBatchTests.cpp")
++target_link_libraries(dma_barrier_batch_tests Vulkan::Headers)
++target_include_directories(dma_barrier_batch_tests PRIVATE ${inc_headers})
++
+ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
+@@ -1345,6 +1350,7 @@ if(BUILD_TESTING)
+ 		TIMEOUT 180)
+ 	add_test(NAME vram_budget COMMAND $<TARGET_FILE:vram_budget_tests>)
+ 	add_test(NAME device_compat COMMAND $<TARGET_FILE:device_compat_tests>)
++	add_test(NAME dma_barrier_batch COMMAND $<TARGET_FILE:dma_barrier_batch_tests>)
+ 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
+ 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
+ 	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
+@@ -2478,6 +2484,7 @@ if(BUILD_TESTING)
+ 		pipeline_list_tests
+ 		vram_budget_tests
+ 		device_compat_tests
++		dma_barrier_batch_tests
+ 		shader_precompile_tests
+ 		shader_vertex_metadata_tests
+ 		resource_materialization_tests
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index b8b4737..30cfe2c 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -4703,7 +4703,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
+ 		if (vaddr > m_gds_buffer.Size() || size > m_gds_buffer.Size() - vaddr) {
+ 			EXIT("BufferCache: GDS fill range is out of bounds\n");
+ 		}
+-		m_gds_buffer.Fill(vaddr, size, value);
++		m_gds_buffer.Fill(vaddr, size, value, true);
+ 		return;
+ 	}
+ 	if (vaddr == 0) {
+@@ -4728,7 +4728,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
+ 	if (preserve_images) {
+ 		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+ 	}
+-	dst->Fill(dst_offset, size, value);
++	dst->Fill(dst_offset, size, value, true);
+ 	RecordKnownFill(vaddr, size, value);
+ }
+ 
+@@ -4933,7 +4933,11 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
+ 		std::tie(src, src_offset) = ObtainBuffer(src_vaddr, size, false, true, BufferId {});
+ 		EXIT_IF(src->is_deleted);
+ 	}
+-	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
++	// KYTY_DMA_BARRIER_BATCH: nothing is recorded through an earlier native handle after this copy.
++	dst->CopyFrom(command, *src, src_offset, dst_offset, size, vk::AccessFlagBits::eMemoryWrite,
++	              vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
++	              vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
++	              vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite, true);
+ }
+ 
+ Buffer& BufferCache::PrepareImageBytes(const RangeSet& ranges, Buffer* target) {
+diff --git a/src/graphics/host_gpu/renderer/cache/dmaBarrierBatch.h b/src/graphics/host_gpu/renderer/cache/dmaBarrierBatch.h
+new file mode 100644
+index 0000000..3f8e519
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/dmaBarrierBatch.h
+@@ -0,0 +1,34 @@
++#ifndef KYTY_GRAPHICS_HOST_GPU_RENDERER_CACHE_DMABARRIERBATCH_H_
++#define KYTY_GRAPHICS_HOST_GPU_RENDERER_CACHE_DMABARRIERBATCH_H_
++
++#include "graphics/host_gpu/vulkanCommon.h"
++
++namespace Libs::Graphics {
++
++[[nodiscard]] inline vk::PipelineStageFlags2 DmaPipelineStagesToSync2(
++    vk::PipelineStageFlags stages) noexcept {
++	return vk::PipelineStageFlags2(
++	    static_cast<VkPipelineStageFlags2>(static_cast<VkPipelineStageFlags>(stages)));
++}
++
++[[nodiscard]] inline vk::BufferMemoryBarrier2 DmaBufferBarrierToSync2(
++    const vk::BufferMemoryBarrier& barrier, vk::PipelineStageFlags2 src_stages,
++    vk::PipelineStageFlags2 dst_stages) noexcept {
++	vk::BufferMemoryBarrier2 out {};
++	out.srcStageMask = src_stages;
++	out.srcAccessMask =
++	    vk::AccessFlags2(static_cast<VkAccessFlags2>(static_cast<VkAccessFlags>(barrier.srcAccessMask)));
++	out.dstStageMask = dst_stages;
++	out.dstAccessMask =
++	    vk::AccessFlags2(static_cast<VkAccessFlags2>(static_cast<VkAccessFlags>(barrier.dstAccessMask)));
++	out.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	out.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	out.buffer              = barrier.buffer;
++	out.offset              = barrier.offset;
++	out.size                = barrier.size;
++	return out;
++}
++
++} // namespace Libs::Graphics
++
++#endif // KYTY_GRAPHICS_HOST_GPU_RENDERER_CACHE_DMABARRIERBATCH_H_
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index 5955a30..35cf105 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -2,10 +2,12 @@
+ 
+ #include "common/alignment.h"
+ #include "common/assert.h"
++#include "common/liveSwitch.h"
+ #include "common/logging/log.h"
+ #include "common/profiler.h"
+ #include "common/ramStats.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/cache/dmaBarrierBatch.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
+ #include "graphics/host_gpu/vramStats.h"
+@@ -325,10 +327,17 @@ vk::BufferMemoryBarrier Buffer::Barrier(uint64_t offset, uint64_t size, vk::Acce
+ 	return barrier;
+ }
+ 
++// KYTY_DMA_BARRIER_BATCH (live, default off; needs the barrier batcher): Buffer::Fill and
++// Buffer::CopyFrom queue their before/after buffer barriers in the batch (render.h) instead of
++// recording each pair around the command: the before barriers join the pending batch (often a
++// guest RELEASE_MEM barrier) in one call, the after barriers join whatever is flushed next. Same
++// scopes; only the number of barrier commands changes.
++static Live::Switch g_dma_barrier_batch("KYTY_DMA_BARRIER_BATCH", Live::ParseDefaultOff);
++
+ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t source_offset,
+                       uint64_t destination_offset, uint64_t size, vk::AccessFlags source_before,
+                       vk::AccessFlags destination_before, vk::AccessFlags source_after,
+-                      vk::AccessFlags destination_after) {
++                      vk::AccessFlags destination_after, bool batch) {
+ 	KYTY_GPU_OP_SITE("buffer.copy");
+ 	if (size == 0 || source_offset > source.Size() || size > source.Size() - source_offset ||
+ 	    destination_offset > Size() || size > Size() - destination_offset) {
+@@ -348,6 +357,33 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
+ 	if (static_cast<bool>((source_before | destination_before) & host_access)) {
+ 		before_stage |= vk::PipelineStageFlagBits::eHost;
+ 	}
++	auto after_stage = vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands};
++	if (static_cast<bool>((source_after | destination_after) & host_access)) {
++		after_stage |= vk::PipelineStageFlagBits::eHost;
++	}
++	if (batch && DmaBarrierBatchEnabled()) {
++		// KYTY_DMA_BARRIER_BATCH: the same barriers through the batch (see Fill).
++		for (const auto& barrier: before) {
++			command.RequestBufferBarrier(
++			    DmaBufferBarrierToSync2(barrier, DmaPipelineStagesToSync2(before_stage),
++			                            vk::PipelineStageFlagBits2::eTransfer),
++			    BarrierOrigin::Upload);
++		}
++		const vk::BufferCopy copy {source_offset, destination_offset, size};
++		command.HelperSink().copyBuffer(source.Handle(), Handle(), 1, &copy);
++		MarkContentWritten();
++		const vk::BufferMemoryBarrier after[] = {
++		    source.Barrier(source_offset, size, vk::AccessFlagBits::eTransferRead, source_after),
++		    Barrier(destination_offset, size, vk::AccessFlagBits::eTransferWrite, destination_after),
++		};
++		for (const auto& barrier: after) {
++			command.RequestBufferBarrier(
++			    DmaBufferBarrierToSync2(barrier, vk::PipelineStageFlagBits2::eTransfer,
++			                            DmaPipelineStagesToSync2(after_stage)),
++			    BarrierOrigin::Upload);
++		}
++		return;
++	}
+ 	const auto native = command.HelperSink();
+ 	native.pipelineBarrier(before_stage, vk::PipelineStageFlagBits::eTransfer,
+ 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, before, 0, nullptr);
+@@ -358,21 +394,39 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
+ 	    source.Barrier(source_offset, size, vk::AccessFlagBits::eTransferRead, source_after),
+ 	    Barrier(destination_offset, size, vk::AccessFlagBits::eTransferWrite, destination_after),
+ 	};
+-	auto after_stage = vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands};
+-	if (static_cast<bool>((source_after | destination_after) & host_access)) {
+-		after_stage |= vk::PipelineStageFlagBits::eHost;
+-	}
+ 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, after_stage,
+ 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 2, after, 0, nullptr);
+ }
+ 
+-void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
++bool Buffer::DmaBarrierBatchEnabled() {
++	return g_dma_barrier_batch.On() && BarrierBatchEnabled();
++}
++
++void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value, bool batch) {
+ 	KYTY_GPU_OP_SITE("buffer.fill");
+ 	if (((offset | size) & 3u) != 0) {
+ 		EXIT("Buffer: fill range must be dword aligned\n");
+ 	}
+ 	auto& command = Scheduler().Current();
+ 	command.EndRendering();
++	if (batch && DmaBarrierBatchEnabled()) {
++		const auto before =
++		    Barrier(offset, size, vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
++		            vk::AccessFlagBits::eTransferWrite);
++		command.RequestBufferBarrier(
++		    DmaBufferBarrierToSync2(before, vk::PipelineStageFlagBits2::eAllCommands,
++		                            vk::PipelineStageFlagBits2::eTransfer),
++		    BarrierOrigin::Upload);
++		command.HelperSink().fillBuffer(Handle(), offset, size, value);
++		MarkContentWritten();
++		const auto after = Barrier(offset, size, vk::AccessFlagBits::eTransferWrite,
++		                           vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite);
++		command.RequestBufferBarrier(
++		    DmaBufferBarrierToSync2(after, vk::PipelineStageFlagBits2::eTransfer,
++		                            vk::PipelineStageFlagBits2::eAllCommands),
++		    BarrierOrigin::Upload);
++		return;
++	}
+ 	const auto before =
+ 	    Barrier(offset, size, vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+ 	            vk::AccessFlagBits::eTransferWrite);
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.h b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+index 689fcd7..526d239 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.h
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.h
+@@ -77,8 +77,13 @@ public:
+ 	              vk::AccessFlags source_after       = vk::AccessFlagBits::eMemoryRead |
+ 	                                                   vk::AccessFlagBits::eMemoryWrite,
+ 	              vk::AccessFlags destination_after  = vk::AccessFlagBits::eMemoryRead |
+-	                                                   vk::AccessFlagBits::eMemoryWrite);
+-	void Fill(uint64_t offset, uint64_t size, uint32_t value);
++	                                                   vk::AccessFlagBits::eMemoryWrite,
++	              bool            batch              = false);
++	// batch: the caller records nothing through a native handle obtained before this call until the
++	// next barrier flush point, so KYTY_DMA_BARRIER_BATCH may leave the after barriers queued.
++	void Fill(uint64_t offset, uint64_t size, uint32_t value, bool batch = false);
++	// KYTY_DMA_BARRIER_BATCH (streamBuffer.cpp; live, default off).
++	[[nodiscard]] static bool DmaBarrierBatchEnabled();
+ 
+ 	// BufferCache state lives directly on the resource.
+ 	bool   is_deleted   = false;
+diff --git a/tests/DmaBarrierBatchTests.cpp b/tests/DmaBarrierBatchTests.cpp
+new file mode 100644
+index 0000000..2ac172e
+--- /dev/null
++++ b/tests/DmaBarrierBatchTests.cpp
+@@ -0,0 +1,73 @@
++#include "graphics/host_gpu/renderer/cache/dmaBarrierBatch.h"
++
++#include <cstdio>
++
++namespace {
++
++int g_failures = 0;
++
++void Check(bool cond, const char* expr, int line) {
++	if (!cond) {
++		std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
++		++g_failures;
++	}
++}
++
++#define CHECK(expr) Check((expr), #expr, __LINE__)
++
++void TestStageConversion() {
++	using Libs::Graphics::DmaPipelineStagesToSync2;
++
++	CHECK(DmaPipelineStagesToSync2(vk::PipelineStageFlagBits::eAllCommands) ==
++	      vk::PipelineStageFlagBits2::eAllCommands);
++	CHECK(DmaPipelineStagesToSync2(vk::PipelineStageFlagBits::eTransfer) ==
++	      vk::PipelineStageFlagBits2::eTransfer);
++	CHECK(DmaPipelineStagesToSync2(vk::PipelineStageFlagBits::eAllCommands |
++	                               vk::PipelineStageFlagBits::eHost) ==
++	      (vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost));
++}
++
++void TestBarrierConversion() {
++	using Libs::Graphics::DmaBufferBarrierToSync2;
++	using Libs::Graphics::DmaPipelineStagesToSync2;
++
++	vk::BufferMemoryBarrier legacy {};
++	legacy.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
++	legacy.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
++	legacy.srcQueueFamilyIndex = 3; // always normalized to VK_QUEUE_FAMILY_IGNORED
++	legacy.dstQueueFamilyIndex = 4;
++	legacy.buffer              = vk::Buffer(reinterpret_cast<VkBuffer>(0x1234ull));
++	legacy.offset              = 4096;
++	legacy.size                = 65536;
++
++	const auto sync2 = DmaBufferBarrierToSync2(
++	    legacy,
++	    DmaPipelineStagesToSync2(vk::PipelineStageFlagBits::eAllCommands |
++	                             vk::PipelineStageFlagBits::eHost),
++	    vk::PipelineStageFlagBits2::eTransfer);
++
++	CHECK(sync2.srcStageMask ==
++	      (vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost));
++	CHECK(sync2.dstStageMask == vk::PipelineStageFlagBits2::eTransfer);
++	CHECK(sync2.srcAccessMask ==
++	      (vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite));
++	CHECK(sync2.dstAccessMask == vk::AccessFlagBits2::eTransferWrite);
++	CHECK(sync2.srcQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED);
++	CHECK(sync2.dstQueueFamilyIndex == VK_QUEUE_FAMILY_IGNORED);
++	CHECK(sync2.buffer == legacy.buffer);
++	CHECK(sync2.offset == 4096);
++	CHECK(sync2.size == 65536);
++}
++
++} // namespace
++
++int main() {
++	TestStageConversion();
++	TestBarrierConversion();
++	if (g_failures != 0) {
++		std::fprintf(stderr, "DmaBarrierBatchTests: %d failure(s)\n", g_failures);
++		return 1;
++	}
++	std::printf("DmaBarrierBatchTests: OK\n");
++	return 0;
++}
