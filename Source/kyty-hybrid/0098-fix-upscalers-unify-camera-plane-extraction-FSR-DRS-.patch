@@ -1,0 +1,759 @@
+From d5ec695c9ac6d2ec130bb6e20ff1509e8c806114 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 04:51:20 -0300
+Subject: [PATCH] fix(upscalers): unify camera plane extraction, FSR DRS
+ history reset, and XeSS context reuse
+
+Extracts a shared UpscalerCamera helper for projection near/far/FOV/reverse-Z detection, Gram-Schmidt camera basis normalization (Streamline ASCD), camera-cut detection, FSR DRS history reset, and XeSS dynamic-input context reuse.
+
+- Adds UpscalerCamera::ExtractCameraPlanes supporting RH/LH, standard-Z/reverse-Z, and infinite-far projections, plus a 3-line startup probe logging m[10]/m[11]/m[14] and extracted planes.
+- Tracks per-slot FSR input dimensions and resets FSR temporal history on DRS size changes or opt-in camera cuts (ASTROHYBRID_UPSCALER_CAM_CUT_RESET=1, default 0), passing real camera near/far/FOV instead of hardcoded constants.
+- Reuses ready XeSS contexts across DRS input changes within the preset's [min, max] bounds reported by xessGetOptimalInputResolution, updating velocity scale and resetting history instead of destroying and rebuilding pipelines.
+- Makes motion-vector jittered and auto-exposure flags configurable via ASTROHYBRID_DLSS_MV_JITTERED and ASTROHYBRID_DLSS_AUTOEXPOSURE across DLSS, FSR, XeSS, and Streamline DLSS-G, and respects ASTROHYBRID_DLSS_DEPTH_INVERTED in Streamline constants.
+- Captures camera matrices in renderDraw when FSR or camera-cut detection requests them even with FrameGen inactive.
+- Adds native unit tests in tests/UpscalerCameraTests.cpp.
+---
+ CMakeLists.txt                                |   5 +
+ src/graphics/host_gpu/renderer/dlss.cpp       |  81 ++++++++--
+ src/graphics/host_gpu/renderer/frameGen.cpp   |  34 +++--
+ src/graphics/host_gpu/renderer/fsr.inc        |  23 ++-
+ src/graphics/host_gpu/renderer/renderDraw.cpp |   6 +-
+ .../host_gpu/renderer/upscalerCamera.h        | 144 ++++++++++++++++++
+ src/graphics/host_gpu/renderer/xess.cpp       |  61 ++++++--
+ tests/UpscalerCameraTests.cpp                 | 140 +++++++++++++++++
+ 8 files changed, 451 insertions(+), 43 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/upscalerCamera.h
+ create mode 100644 tests/UpscalerCameraTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..4709875 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1091,6 +1091,10 @@ add_executable(occlusion_query_state_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/O
+ target_include_directories(occlusion_query_state_tests PRIVATE ${inc_headers})
+ add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_tests>)
+ 
++add_executable(upscaler_camera_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UpscalerCameraTests.cpp")
++target_include_directories(upscaler_camera_tests PRIVATE ${inc_headers})
++add_test(NAME upscaler_camera COMMAND $<TARGET_FILE:upscaler_camera_tests>)
++
+ # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
+ add_executable(binding_path_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
+@@ -2469,6 +2473,7 @@ if(BUILD_TESTING)
+ 		lod_stats_report_tests
+ 		occlusion_pairs_tests
+ 		occlusion_query_state_tests
++		upscaler_camera_tests
+ 		game_patch_filter_tests
+ 		u59_preset_tests
+ 		lru_cache_tests
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index a798a5c..d4bbe35 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/dlss.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/upscalerCamera.h"
+ #include "graphics/host_gpu/renderer/xess.h"
+ 
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+@@ -213,10 +214,20 @@ struct DepthPair {
+ };
+ 
+ struct State {
+-	uint64_t pass_hash = 0x2936e5eca99d75e7ull;
+-	float    jitter_sign = 1.0f;
++	uint64_t pass_hash      = 0x2936e5eca99d75e7ull;
++	float    jitter_sign    = 1.0f;
+ 	bool     depth_inverted = false;
+-	int      quality = 0; // 0 quality, 1 balanced, 2 performance, 3 dlaa
++	bool     mv_jittered    = true;
++	bool     auto_exposure  = true;
++	bool     cam_cut_reset  = false;
++	int      quality        = 0; // 0 quality, 1 balanced, 2 performance, 3 dlaa
++	// Latest captured camera for FSR and opt-in camera-cut history resets (CP thread only).
++	UpscalerCamera::CameraPlanes camera {};
++	bool                         camera_pose_valid = false;
++	bool                         camera_cut_pending = false;
++	bool                         camera_captured_frame = false;
++	float                        prev_camera_pos[3] {};
++	float                        prev_camera_fwd[3] {0.0f, 0.0f, -1.0f};
+ 	std::array<DepthPair, 16> depth_pairs {};
+ 	uint32_t depth_next = 0;
+ 	bool     init_tried = false;
+@@ -256,6 +267,18 @@ State& Get() {
+ 		if (const char* value = std::getenv("ASTROHYBRID_DLSS_DEPTH_INVERTED"); value != nullptr) {
+ 			s.depth_inverted = std::strcmp(value, "0") != 0;
+ 		}
++		// ASTROHYBRID_DLSS_MV_JITTERED=0|1 (default 1): diagnostic toggle for MVJittered flag.
++		if (const char* value = std::getenv("ASTROHYBRID_DLSS_MV_JITTERED"); value != nullptr) {
++			s.mv_jittered = std::strcmp(value, "0") != 0;
++		}
++		// ASTROHYBRID_DLSS_AUTOEXPOSURE=0|1 (default 1): diagnostic toggle for AutoExposure flag.
++		if (const char* value = std::getenv("ASTROHYBRID_DLSS_AUTOEXPOSURE"); value != nullptr) {
++			s.auto_exposure = std::strcmp(value, "0") != 0;
++		}
++		// ASTROHYBRID_UPSCALER_CAM_CUT_RESET=1 (default 0): reset temporal history on camera cuts.
++		if (const char* value = std::getenv("ASTROHYBRID_UPSCALER_CAM_CUT_RESET"); value != nullptr) {
++			s.cam_cut_reset = std::strcmp(value, "1") == 0;
++		}
+ 		if (const char* value = std::getenv("ASTROHYBRID_DLSS_QUALITY"); value != nullptr) {
+ 			s.quality = std::strcmp(value, "balanced") == 0      ? 1
+ 			            : std::strcmp(value, "performance") == 0 ? 2
+@@ -307,7 +330,10 @@ bool Fail(State& s, Fallback reason) {
+ } // namespace
+ 
+ void RenderExecutor::NoteFrameGenCamera(const PreparedBindings& stage) {
+-	if (!FrameGen::CameraWanted()) {
++	auto&      s                = Get();
++	const bool want_for_fg      = FrameGen::CameraWanted();
++	const bool want_for_upscale = (Fsr::Requested() || s.cam_cut_reset) && !s.camera_captured_frame;
++	if (!want_for_fg && !want_for_upscale) {
+ 		return;
+ 	}
+ 	// The game's per-view constants: a perspective projection at offset 128 of a 576-byte buffer,
+@@ -327,21 +353,45 @@ void RenderExecutor::NoteFrameGenCamera(const PreparedBindings& stage) {
+ 		const auto aspect = m[5] / m[0];
+ 		const bool shape  = m[0] > 0.2f && m[5] > 0.2f && zero(m[1]) && zero(m[4]) && zero(m[15]) &&
+ 		                   std::fabs(std::fabs(m[11]) - 1.0f) <= 1e-5f;
+-		// Diagnostic (first few candidates per session): the projection the game submits, so a
+-		// render-aspect patch can be checked from the log (m[5] is the vertical scale: a hor+ patch
+-		// keeps it fixed while m[0] shrinks with 1/aspect).
++		// Diagnostic (first few candidates per session): the projection the game submits, so
++		// render aspect, near/far clip planes, and depth-inversion convention can be verified from
++		// the log directly.
+ 		static int probe_printed = 0;
+ 		if (shape && probe_printed < 3) {
+ 			probe_printed++;
+-			std::printf("DLSS-G: camera projection m[0]=%.6f m[5]=%.6f aspect=%.6f vfov=%.4f deg\n",
+-			            static_cast<double>(m[0]), static_cast<double>(m[5]), static_cast<double>(aspect),
+-			            2.0 * std::atan(1.0 / static_cast<double>(m[5])) * 57.29577951308232);
++			const auto planes = UpscalerCamera::ExtractCameraPlanes(m);
++			std::printf("DLSS-G: camera projection m[0]=%.6f m[5]=%.6f m[10]=%.6f m[11]=%.1f "
++			            "m[14]=%.6f aspect=%.6f vfov=%.4f deg near=%.4f far=%.1f reverseZ=%d\n",
++			            static_cast<double>(m[0]), static_cast<double>(m[5]),
++			            static_cast<double>(m[10]), static_cast<double>(m[11]),
++			            static_cast<double>(m[14]), static_cast<double>(aspect),
++			            2.0 * std::atan(1.0 / static_cast<double>(m[5])) * 57.29577951308232,
++			            static_cast<double>(planes.near_plane), static_cast<double>(planes.far_plane),
++			            planes.reverse_z ? 1 : 0);
+ 			std::fflush(stdout);
+ 		}
+ 		if (!shape || aspect < kMinCameraAspect || aspect > kMaxCameraAspect) {
+ 			continue;
+ 		}
+-		FrameGen::SetCamera(m);
++		if (want_for_upscale) {
++			const auto planes = UpscalerCamera::ExtractCameraPlanes(m);
++			if (planes.valid) {
++				s.camera = planes;
++			}
++			float pos[3] {}, fwd[3] {};
++			UpscalerCamera::ExtractCameraPose(m + 16, pos, fwd);
++			if (s.cam_cut_reset && s.camera_pose_valid &&
++			    UpscalerCamera::IsCameraCut(s.prev_camera_pos, s.prev_camera_fwd, pos, fwd)) {
++				s.camera_cut_pending = true;
++			}
++			std::memcpy(s.prev_camera_pos, pos, sizeof(pos));
++			std::memcpy(s.prev_camera_fwd, fwd, sizeof(fwd));
++			s.camera_pose_valid     = true;
++			s.camera_captured_frame = true;
++		}
++		if (want_for_fg) {
++			FrameGen::SetCamera(m);
++		}
+ 		return;
+ 	}
+ }
+@@ -681,8 +731,8 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		                     : NVSDK_NGX_PerfQuality_Value_MaxQuality;
+ 		create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+ 		                              NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+-		                              NVSDK_NGX_DLSS_Feature_Flags_MVJittered |
+-		                              NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
++		                              (s.mv_jittered ? NVSDK_NGX_DLSS_Feature_Flags_MVJittered : 0) |
++		                              (s.auto_exposure ? NVSDK_NGX_DLSS_Feature_Flags_AutoExposure : 0) |
+ 		                              (s.depth_inverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0);
+ 		NVSDK_NGX_Handle* created = nullptr;
+ 		const auto result = NGX_VULKAN_CREATE_DLSS_EXT(static_cast<VkCommandBuffer>(cmd), 1, 1,
+@@ -763,8 +813,11 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	eval.InJitterOffsetY   = s.jitter_sign * jitter_uv[1] * static_cast<float>(in_h);
+ 	eval.InMVScaleX        = -static_cast<float>(in_w);
+ 	eval.InMVScaleY        = -static_cast<float>(in_h);
++	const bool cam_cut = s.cam_cut_reset && s.camera_cut_pending;
++	s.camera_cut_pending    = false;
++	s.camera_captured_frame = false;
+ 	eval.InRenderSubrectDimensions = {in_w, in_h};
+-	eval.InReset = (slot->last_frame == 0 || frame != slot->last_frame + 1) ? 1 : 0;
++	eval.InReset = (slot->last_frame == 0 || frame != slot->last_frame + 1 || cam_cut) ? 1 : 0;
+ 	slot->last_frame = frame;
+ 	s.last_jitter[0] = eval.InJitterOffsetX;
+ 	s.last_jitter[1] = eval.InJitterOffsetY;
+diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
+index 1d0db8c..e17d383 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.cpp
++++ b/src/graphics/host_gpu/renderer/frameGen.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ 
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/upscalerCamera.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -636,17 +637,24 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 		Copy(consts.clipToLensClip, identity);
+ 		Copy(consts.clipToPrevClip, clip_to_prev);
+ 		Copy(consts.prevClipToClip, prev_to_clip);
+-		consts.cameraRight = sl::float3(inverse_view[0], inverse_view[1], inverse_view[2]);
+-		consts.cameraUp    = sl::float3(inverse_view[4], inverse_view[5], inverse_view[6]);
+-		consts.cameraFwd   = sl::float3(-inverse_view[8], -inverse_view[9], -inverse_view[10]);
++		float right[3] {inverse_view[0], inverse_view[1], inverse_view[2]};
++		float up[3] {inverse_view[4], inverse_view[5], inverse_view[6]};
++		float fwd[3] {-inverse_view[8], -inverse_view[9], -inverse_view[10]};
++		UpscalerCamera::NormalizeCameraBasis(right, up, fwd);
++		consts.cameraRight = sl::float3(right[0], right[1], right[2]);
++		consts.cameraUp    = sl::float3(up[0], up[1], up[2]);
++		consts.cameraFwd   = sl::float3(fwd[0], fwd[1], fwd[2]);
+ 		consts.cameraPos   = sl::float3(inverse_view[12], inverse_view[13], inverse_view[14]);
+-		const float a = s.projection[10];
+-		const float b = s.projection[14];
+-		consts.cameraNear        = (a != 0.0f) ? b / a : 0.1f;
+-		consts.cameraFar         = (a + 1.0f != 0.0f) ? b / (a + 1.0f) : 1000.0f;
+-		consts.cameraFOV         = 2.0f * std::atan(1.0f / s.projection[5]);
+-		consts.cameraAspectRatio = s.projection[5] != 0.0f ? s.projection[5] / s.projection[0] : 1.0f;
+-		consts.depthInverted     = sl::Boolean::eFalse;
++		const auto planes  = UpscalerCamera::ExtractCameraPlanes(s.projection.data());
++		consts.cameraNear        = planes.valid ? planes.near_plane : 0.1f;
++		consts.cameraFar         = planes.valid ? planes.far_plane : 1000.0f;
++		consts.cameraFOV         = planes.valid ? planes.vfov_rad : 1.0472f;
++		consts.cameraAspectRatio = planes.valid ? planes.aspect : 1.0f;
++		static const bool depth_inverted = [] {
++			const char* value = std::getenv("ASTROHYBRID_DLSS_DEPTH_INVERTED");
++			return value != nullptr && std::strcmp(value, "0") != 0;
++		}();
++		consts.depthInverted     = depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+ 		consts.reset             = s.previous_valid && s.camera_valid ? sl::Boolean::eFalse : sl::Boolean::eTrue;
+ 		s.previous_view_projection = view_projection;
+ 		s.previous_valid           = s.camera_valid;
+@@ -656,6 +664,10 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 		const char* value = std::getenv("ASTROHYBRID_DLSS_JITTER_SIGN");
+ 		return value != nullptr && std::strtof(value, nullptr) < 0 ? -1.0f : 1.0f;
+ 	}();
++	static const bool mv_jittered = [] {
++		const char* value = std::getenv("ASTROHYBRID_DLSS_MV_JITTERED");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
+ 	consts.jitterOffset              = sl::float2(jitter_sign * jitter_uv[0] * static_cast<float>(width),
+ 	                                              jitter_sign * jitter_uv[1] * static_cast<float>(height));
+ 	consts.mvecScale                 = sl::float2(-1.0f, -1.0f);
+@@ -664,7 +676,7 @@ bool TagFrame(VkCommandBuffer cmd, const ImageInput& depth, const ImageInput& mo
+ 	consts.motionVectors3D           = sl::Boolean::eFalse;
+ 	consts.orthographicProjection    = sl::Boolean::eFalse;
+ 	consts.motionVectorsDilated      = sl::Boolean::eFalse;
+-	consts.motionVectorsJittered     = sl::Boolean::eTrue;
++	consts.motionVectorsJittered     = mv_jittered ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+ 	if (s.api.set_constants(consts, *token, viewport) != sl::Result::eOk) {
+ 		s.tag_failures++;
+ 		return false;
+diff --git a/src/graphics/host_gpu/renderer/fsr.inc b/src/graphics/host_gpu/renderer/fsr.inc
+index 463e8e7..08e4906 100644
+--- a/src/graphics/host_gpu/renderer/fsr.inc
++++ b/src/graphics/host_gpu/renderer/fsr.inc
+@@ -27,6 +27,8 @@ struct FsrSlot {
+ 	uint32_t   in_h         = 0;
+ 	uint32_t   out_w        = 0;
+ 	uint32_t   out_h        = 0;
++	uint32_t   last_in_w    = 0;
++	uint32_t   last_in_h    = 0;
+ 	uint32_t   last_frame   = 0;
+ 	int64_t    last_eval_ns = 0;
+ 	uint64_t   last_use     = 0;
+@@ -317,8 +319,9 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 			ffxCreateContextDescUpscale create {};
+ 			create.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+ 			create.header.pNext = &backend.header;
+-			create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE |
+-			               FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION |
++			create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
++			               (d.auto_exposure ? FFX_UPSCALE_ENABLE_AUTO_EXPOSURE : 0u) |
++			               (d.mv_jittered ? FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION : 0u) |
+ 			               FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION |
+ 			               (d.depth_inverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u);
+ 			create.maxRenderSize  = {max_w, max_h};
+@@ -387,12 +390,18 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 	dispatch.frameTimeDelta = slot->last_eval_ns != 0
+ 	                              ? std::clamp(static_cast<float>(now - slot->last_eval_ns) / 1.0e6f, 1.0f, 100.0f)
+ 	                              : 16.7f;
+-	dispatch.preExposure             = 1.0f;
+-	dispatch.reset                   = slot->last_frame == 0 || frame != slot->last_frame + 1;
+-	dispatch.cameraNear              = 0.1f;
+-	dispatch.cameraFar               = 10000.0f;
+-	dispatch.cameraFovAngleVertical  = 1.0472f;
++	const bool cam_cut      = d.cam_cut_reset && d.camera_cut_pending;
++	d.camera_cut_pending    = false;
++	d.camera_captured_frame = false;
++	dispatch.preExposure = 1.0f;
++	dispatch.reset       = UpscalerCamera::FsrNeedsReset(slot->last_frame, frame, slot->last_in_w,
++	                                                     slot->last_in_h, in_w, in_h, cam_cut);
++	dispatch.cameraNear              = d.camera.valid ? d.camera.near_plane : 0.1f;
++	dispatch.cameraFar               = d.camera.valid ? d.camera.far_plane : 10000.0f;
++	dispatch.cameraFovAngleVertical  = d.camera.valid ? d.camera.vfov_rad : 1.0472f;
+ 	dispatch.viewSpaceToMetersFactor = 1.0f;
++	slot->last_in_w    = in_w;
++	slot->last_in_h    = in_h;
+ 	slot->last_frame   = frame;
+ 	slot->last_eval_ns = now;
+ 	const auto result = s.api.Dispatch(&slot->context, &dispatch.header);
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 3000169..212e846 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -4191,9 +4191,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		if (state.color_count != 0 && Fsr::FrameGenActive()) {
+ 			NoteHudlessTarget(state.color_info[0]);
+ 		}
+-		if (FrameGen::Active() && state.ps_active && bindings.pixel.has_value()) {
++		if (state.ps_active && bindings.pixel.has_value()) {
+ 			NoteFrameGenCamera(*bindings.pixel);
+-			TagFrameGen(buffer, *bindings.pixel);
++			if (FrameGen::Active()) {
++				TagFrameGen(buffer, *bindings.pixel);
++			}
+ 		}
+ 		if (state.ps_active && bindings.pixel.has_value() && state.color_count != 0 &&
+ 		    ((Dlss::Requested() && TryDlssUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
+diff --git a/src/graphics/host_gpu/renderer/upscalerCamera.h b/src/graphics/host_gpu/renderer/upscalerCamera.h
+new file mode 100644
+index 0000000..f567162
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/upscalerCamera.h
+@@ -0,0 +1,144 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERCAMERA_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERCAMERA_H_
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace Libs::Graphics::UpscalerCamera {
++
++struct CameraPlanes {
++	float near_plane = 0.1f;
++	float far_plane  = 10000.0f;
++	float vfov_rad   = 1.0472f;
++	float aspect     = 16.0f / 9.0f;
++	bool  reverse_z  = false;
++	bool  valid      = false;
++};
++
++// Extracts positive near/far clip planes, vertical FOV, aspect ratio, and whether the projection
++// uses reverse-Z (depth 1 at near, 0 at far) from a row-major row-vector perspective matrix
++// (z_clip = z * m[10] + m[14], w_clip = z * m[11], m[11] = +/-1). Handles both RH (m[11]=-1) and
++// LH (m[11]=+1) and infinite-far reverse-Z (m[10]=0).
++[[nodiscard]] inline CameraPlanes ExtractCameraPlanes(const float m[16]) noexcept {
++	CameraPlanes out {};
++	if (m == nullptr || !std::isfinite(m[0]) || !std::isfinite(m[5]) || !std::isfinite(m[10]) ||
++	    !std::isfinite(m[11]) || !std::isfinite(m[14]) || m[0] <= 1e-6f || m[5] <= 1e-6f ||
++	    std::fabs(std::fabs(m[11]) - 1.0f) > 1e-3f) {
++		return out;
++	}
++	out.vfov_rad = 2.0f * std::atan(1.0f / m[5]);
++	out.aspect   = m[5] / m[0];
++
++	// With w_clip = +d > 0 along z = s * d (s = sign(m[11])): z_ndc(d) = p + b / d, where p = a * s.
++	// d0 solves z_ndc(d0) = 0, d1 solves z_ndc(d1) = 1.
++	const double s      = m[11] < 0.0f ? -1.0 : 1.0;
++	const double p      = static_cast<double>(m[10]) * s;
++	const double b      = static_cast<double>(m[14]);
++
++	const bool   inf_d0 = std::fabs(p) < 1e-7;
++	const bool   inf_d1 = std::fabs(1.0 - p) < 1e-7;
++	const double d0     = inf_d0 ? 10000.0 : (-b / p);
++	const double d1     = inf_d1 ? 10000.0 : (b / (1.0 - p));
++
++	if (std::isfinite(d0) && std::isfinite(d1) && d0 > 0.0 && d1 > 0.0) {
++		if (d1 < d0) {
++			out.reverse_z  = true;
++			out.near_plane = static_cast<float>(d1);
++			out.far_plane  = static_cast<float>(d0);
++		} else {
++			out.reverse_z  = false;
++			out.near_plane = static_cast<float>(d0);
++			out.far_plane  = static_cast<float>(d1);
++		}
++		out.valid = true;
++	}
++	return out;
++}
++
++// Extracts world-space camera position and forward unit vector from a row-major rigid view matrix
++// (rotation in upper-left 3x3, translation in row 3).
++inline void ExtractCameraPose(const float v[16], float pos[3], float fwd[3]) noexcept {
++	for (int i = 0; i < 3; i++) {
++		fwd[i] = -v[i * 4 + 2];
++		pos[i] = -(v[12] * v[i * 4 + 0] + v[13] * v[i * 4 + 1] + v[14] * v[i * 4 + 2]);
++	}
++	const float len = std::sqrt(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
++	if (len > 1e-6f) {
++		fwd[0] /= len;
++		fwd[1] /= len;
++		fwd[2] /= len;
++	}
++}
++
++// Gram-Schmidt orthonormalization of (right, up, fwd) so Streamline's Auto Scene Change Detection
++// orthonormal matrix check does not fail due to floating-point drift or uniform scaling.
++inline void NormalizeCameraBasis(float right[3], float up[3], float fwd[3]) noexcept {
++	const auto norm = [](float v[3], float fx, float fy, float fz) {
++		const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
++		if (std::isfinite(len) && len > 1e-6f) {
++			v[0] /= len;
++			v[1] /= len;
++			v[2] /= len;
++		} else {
++			v[0] = fx;
++			v[1] = fy;
++			v[2] = fz;
++		}
++	};
++	const auto dot = [](const float a[3], const float b[3]) {
++		return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++	};
++	norm(fwd, 0.0f, 0.0f, -1.0f);
++	const float u_dot_f = dot(up, fwd);
++	up[0] -= u_dot_f * fwd[0];
++	up[1] -= u_dot_f * fwd[1];
++	up[2] -= u_dot_f * fwd[2];
++	norm(up, 0.0f, 1.0f, 0.0f);
++	const float r_dot_f = dot(right, fwd);
++	const float r_dot_u = dot(right, up);
++	right[0] -= r_dot_f * fwd[0] + r_dot_u * up[0];
++	right[1] -= r_dot_f * fwd[1] + r_dot_u * up[1];
++	right[2] -= r_dot_f * fwd[2] + r_dot_u * up[2];
++	norm(right, 1.0f, 0.0f, 0.0f);
++}
++
++// Heuristic camera-cut detection: large world-space teleport or sudden orientation snap between
++// consecutive frames.
++[[nodiscard]] inline bool IsCameraCut(const float prev_pos[3], const float prev_fwd[3],
++                                      const float curr_pos[3], const float curr_fwd[3],
++                                      float max_pos_delta = 25.0f,
++                                      float min_fwd_dot   = 0.25f) noexcept {
++	const float dx      = curr_pos[0] - prev_pos[0];
++	const float dy      = curr_pos[1] - prev_pos[1];
++	const float dz      = curr_pos[2] - prev_pos[2];
++	const float dist_sq = dx * dx + dy * dy + dz * dz;
++	if (!std::isfinite(dist_sq) || dist_sq > max_pos_delta * max_pos_delta) {
++		return true;
++	}
++	const float d = prev_fwd[0] * curr_fwd[0] + prev_fwd[1] * curr_fwd[1] + prev_fwd[2] * curr_fwd[2];
++	return !std::isfinite(d) || d < min_fwd_dot;
++}
++
++// FSR temporal history must reset on first frame, non-consecutive frame counter, DRS input size
++// change (prevents stale history artifacts across dynamic-resolution transitions), or camera cut.
++[[nodiscard]] inline bool FsrNeedsReset(uint32_t last_frame, uint32_t frame, uint32_t last_in_w,
++                                        uint32_t last_in_h, uint32_t in_w, uint32_t in_h,
++                                        bool camera_cut) noexcept {
++	return last_frame == 0 || frame != last_frame + 1 || last_in_w != in_w || last_in_h != in_h ||
++	       camera_cut;
++}
++
++// XeSS contexts support dynamic input resolution within the active quality preset's [min, max]
++// input range without destroying and rebuilding pipelines when DRS changes input size.
++[[nodiscard]] inline bool XessCanReuseContext(uint32_t ctx_out_w, uint32_t ctx_out_h,
++                                              uint32_t min_in_w, uint32_t min_in_h,
++                                              uint32_t max_in_w, uint32_t max_in_h, uint32_t in_w,
++                                              uint32_t in_h, uint32_t out_w, uint32_t out_h) noexcept {
++	return ctx_out_w == out_w && ctx_out_h == out_h && min_in_w > 0 && min_in_h > 0 &&
++	       in_w >= min_in_w && in_w <= max_in_w && in_h >= min_in_h && in_h <= max_in_h;
++}
++
++} // namespace Libs::Graphics::UpscalerCamera
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERCAMERA_H_
+diff --git a/src/graphics/host_gpu/renderer/xess.cpp b/src/graphics/host_gpu/renderer/xess.cpp
+index 1d9cca8..4b909a0 100644
+--- a/src/graphics/host_gpu/renderer/xess.cpp
++++ b/src/graphics/host_gpu/renderer/xess.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/xess.h"
+ 
+ #include "common/threads.h"
++#include "graphics/host_gpu/renderer/upscalerCamera.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+@@ -196,6 +197,8 @@ const char* QualityName(int quality) {
+ struct Context {
+ 	xess_context_handle_t handle = nullptr;
+ 	uint32_t              in_w = 0, in_h = 0, out_w = 0, out_h = 0;
++	uint32_t              min_in_w = 0, min_in_h = 0, max_in_w = 0, max_in_h = 0;
++	uint32_t              vel_w = 0, vel_h = 0;
+ 	std::atomic<int>      quality {0};
+ 	std::atomic<int>      status {0}; // 0 preparing, 1 ready, -1 failed
+ 	std::thread           worker;
+@@ -270,9 +273,18 @@ State& Get() {
+ 		if (const char* value = std::getenv("ASTROHYBRID_XESS_LOG"); value != nullptr) {
+ 			s.log = std::strcmp(value, "1") == 0;
+ 		}
++		bool mv_jittered   = true;
++		bool auto_exposure = true;
++		if (const char* value = std::getenv("ASTROHYBRID_DLSS_MV_JITTERED"); value != nullptr) {
++			mv_jittered = std::strcmp(value, "0") != 0;
++		}
++		if (const char* value = std::getenv("ASTROHYBRID_DLSS_AUTOEXPOSURE"); value != nullptr) {
++			auto_exposure = std::strcmp(value, "0") != 0;
++		}
+ 		// HDR colour (the default), low-resolution motion vectors that include the jitter, auto
+ 		// exposure: as DLSS is created for this pass (dlss.cpp).
+-		s.init_flags = XESS_INIT_FLAG_JITTERED_MV | XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE |
++		s.init_flags = (mv_jittered ? XESS_INIT_FLAG_JITTERED_MV : 0u) |
++		               (auto_exposure ? XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE : 0u) |
+ 		               (s.depth_inverted ? XESS_INIT_FLAG_INVERTED_DEPTH : 0u);
+ 		return s;
+ 	}();
+@@ -399,6 +411,17 @@ void Prepare(const std::shared_ptr<Context>& context, GraphicContext* graphics,
+ 		return;
+ 	}
+ 	context->quality = quality;
++	{
++		const xess_2d_t output {context->out_w, context->out_h};
++		xess_2d_t       optimal {}, minimum {}, maximum {};
++		if (api.optimal_input(context->handle, &output, static_cast<xess_quality_settings_t>(quality),
++		                      &optimal, &minimum, &maximum) == XESS_RESULT_SUCCESS) {
++			context->min_in_w = minimum.x;
++			context->min_in_h = minimum.y;
++			context->max_in_w = maximum.x;
++			context->max_in_h = maximum.y;
++		}
++	}
+ 	xess_vk_init_params_t params {};
+ 	params.outputResolution = {context->out_w, context->out_h};
+ 	params.qualitySetting   = static_cast<xess_quality_settings_t>(quality);
+@@ -426,6 +449,8 @@ void Prepare(const std::shared_ptr<Context>& context, GraphicContext* graphics,
+ 	// one; XeSS wants pixels from the current to the previous (dlss.h).
+ 	api.set_velocity_scale(context->handle, -static_cast<float>(context->in_w),
+ 	                       -static_cast<float>(context->in_h));
++	context->vel_w = context->in_w;
++	context->vel_h = context->in_h;
+ 	std::printf("XeSS: Super Resolution ready, %ux%u -> %ux%u, preset %s, depth inverted %d, jitter "
+ 	            "sign %+.0f (%.0f ms)\n",
+ 	            context->in_w, context->in_h, context->out_w, context->out_h, QualityName(quality),
+@@ -855,11 +880,18 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		return Fail(s, Fallback::Sizes);
+ 	}
+ 
+-	// A context for this size: the spare one from device creation, else a new one; both get
+-	// ready on a worker while the game's pass keeps running.
+-	auto& graphics = m_context.GetGraphics();
+-	if (s.current == nullptr || s.current->in_w != in_w || s.current->in_h != in_h ||
+-	    s.current->out_w != out_w || s.current->out_h != out_h) {
++	// Reuse the active context across dynamic-resolution input changes whenever (in_w, in_h) stays
++	// within the initialised preset's supported [min, max] range, avoiding pipeline rebuild stalls.
++	auto&      graphics = m_context.GetGraphics();
++	const bool exact_match = s.current != nullptr && s.current->in_w == in_w &&
++	                         s.current->in_h == in_h && s.current->out_w == out_w &&
++	                         s.current->out_h == out_h;
++	const bool drs_reusable =
++	    s.current != nullptr && s.current->status.load(std::memory_order_acquire) == 1 &&
++	    UpscalerCamera::XessCanReuseContext(s.current->out_w, s.current->out_h, s.current->min_in_w,
++	                                        s.current->min_in_h, s.current->max_in_w,
++	                                        s.current->max_in_h, in_w, in_h, out_w, out_h);
++	if (!exact_match && !drs_reusable) {
+ 		std::shared_ptr<Context> context;
+ 		bool                     build_started = false;
+ 		if (s.spare != nullptr) {
+@@ -937,6 +969,15 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	};
+ 	bool execute_ok = views[0] && views[1] && views[2] && views[3];
+ 	if (execute_ok) {
++		const bool drs_changed = s.current->vel_w != in_w || s.current->vel_h != in_h;
++		if (drs_changed) {
++			api.set_velocity_scale(s.current->handle, -static_cast<float>(in_w),
++			                       -static_cast<float>(in_h));
++			s.current->vel_w = in_w;
++			s.current->vel_h = in_h;
++			s.current->in_w  = in_w;
++			s.current->in_h  = in_h;
++		}
+ 		xess_vk_execute_params_t params {};
+ 		params.colorTexture    = resource(color, views[0], vk::ImageAspectFlagBits::eColor);
+ 		params.velocityTexture = resource(mv, views[1], vk::ImageAspectFlagBits::eColor);
+@@ -946,10 +987,9 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		params.jitterOffsetX = s.jitter_sign * jitter_uv[0] * static_cast<float>(in_w);
+ 		params.jitterOffsetY = s.jitter_sign * jitter_uv[1] * static_cast<float>(in_h);
+ 		params.exposureScale = 1.0f;
+-		params.resetHistory  = (s.last_frame == 0 || frame != s.last_frame + 1) ? 1u : 0u;
++		params.resetHistory  = (s.last_frame == 0 || frame != s.last_frame + 1 || drs_changed) ? 1u : 0u;
+ 		params.inputWidth    = in_w;
+ 		params.inputHeight   = in_h;
+-		s.last_frame         = frame;
+ 		s.last_jitter[0]     = params.jitterOffsetX;
+ 		s.last_jitter[1]     = params.jitterOffsetY;
+ 		const auto result = api.execute(s.current->handle, static_cast<VkCommandBuffer>(cmd), &params);
+@@ -959,7 +999,10 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 				std::printf("XeSS: execution failed (%s)\n", ResultName(result));
+ 				std::fflush(stdout);
+ 			}
+-			execute_ok = false;
++			s.last_frame = 0;
++			execute_ok   = false;
++		} else {
++			s.last_frame = frame;
+ 		}
+ 	}
+ 	buffer.ForgetBoundState();
+diff --git a/tests/UpscalerCameraTests.cpp b/tests/UpscalerCameraTests.cpp
+new file mode 100644
+index 0000000..b371cd4
+--- /dev/null
++++ b/tests/UpscalerCameraTests.cpp
+@@ -0,0 +1,140 @@
++#include "graphics/host_gpu/renderer/upscalerCamera.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++
++namespace {
++
++using namespace Libs::Graphics::UpscalerCamera;
++
++void Require(bool cond, const char* msg) {
++	if (!cond) {
++		std::fprintf(stderr, "FAIL: %s\n", msg);
++		std::exit(1);
++	}
++}
++
++void ExpectNear(float a, float b, float eps, const char* msg) {
++	if (std::fabs(a - b) > eps) {
++		std::fprintf(stderr, "FAIL %s: expected %.5f, got %.5f\n", msg, static_cast<double>(b),
++		             static_cast<double>(a));
++		std::exit(1);
++	}
++}
++
++void TestProjectionExtraction() {
++	const float n = 0.2f;
++	const float f = 500.0f;
++	const float vfov = 1.04719755f; // 60 deg
++	const float fy   = 1.0f / std::tan(vfov * 0.5f);
++	const float fx   = fy / (16.0f / 9.0f);
++
++	// 1. Right-handed standard-Z [0..1] (m[11] = -1)
++	{
++		float m[16] {};
++		m[0]  = fx;
++		m[5]  = fy;
++		m[10] = -f / (f - n);
++		m[11] = -1.0f;
++		m[14] = -f * n / (f - n);
++		const auto p = ExtractCameraPlanes(m);
++		Require(p.valid && !p.reverse_z, "RH standard-Z valid and non-reversed");
++		ExpectNear(p.near_plane, n, 1e-4f, "RH standard-Z near");
++		ExpectNear(p.far_plane, f, 0.1f, "RH standard-Z far");
++		ExpectNear(p.vfov_rad, vfov, 1e-4f, "RH standard-Z vfov");
++		ExpectNear(p.aspect, 16.0f / 9.0f, 1e-4f, "RH standard-Z aspect");
++	}
++
++	// 2. Right-handed reverse-Z [1..0] (m[11] = -1)
++	{
++		float m[16] {};
++		m[0]  = fx;
++		m[5]  = fy;
++		m[10] = n / (f - n);
++		m[11] = -1.0f;
++		m[14] = f * n / (f - n);
++		const auto p = ExtractCameraPlanes(m);
++		Require(p.valid && p.reverse_z, "RH reverse-Z valid and reversed");
++		ExpectNear(p.near_plane, n, 1e-4f, "RH reverse-Z near");
++		ExpectNear(p.far_plane, f, 1e-2f, "RH reverse-Z far");
++	}
++
++	// 3. Right-handed infinite-far reverse-Z (m[10] = 0, m[14] = n)
++	{
++		float m[16] {};
++		m[0]  = fx;
++		m[5]  = fy;
++		m[10] = 0.0f;
++		m[11] = -1.0f;
++		m[14] = n;
++		const auto p = ExtractCameraPlanes(m);
++		Require(p.valid && p.reverse_z, "RH infinite reverse-Z valid and reversed");
++		ExpectNear(p.near_plane, n, 1e-4f, "RH infinite reverse-Z near");
++		ExpectNear(p.far_plane, 10000.0f, 1e-2f, "RH infinite reverse-Z far fallback");
++	}
++
++	// 4. Left-handed reverse-Z (m[11] = +1)
++	{
++		float m[16] {};
++		m[0]  = fx;
++		m[5]  = fy;
++		m[10] = -n / (f - n);
++		m[11] = 1.0f;
++		m[14] = f * n / (f - n);
++		const auto p = ExtractCameraPlanes(m);
++		Require(p.valid && p.reverse_z, "LH reverse-Z valid and reversed");
++		ExpectNear(p.near_plane, n, 1e-4f, "LH reverse-Z near");
++		ExpectNear(p.far_plane, f, 1e-2f, "LH reverse-Z far");
++	}
++}
++
++void TestCameraBasisAndCut() {
++	float r[3] {2.0f, 0.05f, 0.0f};
++	float u[3] {0.0f, 2.0f, 0.03f};
++	float f[3] {0.0f, 0.0f, -2.0f};
++	NormalizeCameraBasis(r, u, f);
++	const auto dot = [](const float a[3], const float b[3]) {
++		return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++	};
++	ExpectNear(dot(r, r), 1.0f, 1e-5f, "right unit");
++	ExpectNear(dot(u, u), 1.0f, 1e-5f, "up unit");
++	ExpectNear(dot(f, f), 1.0f, 1e-5f, "fwd unit");
++	ExpectNear(dot(r, u), 0.0f, 1e-5f, "right perp up");
++	ExpectNear(dot(r, f), 0.0f, 1e-5f, "right perp fwd");
++	ExpectNear(dot(u, f), 0.0f, 1e-5f, "up perp fwd");
++
++	const float p0[3] {0, 0, 0};
++	const float f0[3] {0, 0, -1};
++	const float p_small[3] {1.5f, 0, 0};
++	const float p_jump[3] {40.0f, 0, 0};
++	const float f_flip[3] {0, 0, 1};
++	Require(!IsCameraCut(p0, f0, p_small, f0), "normal motion is not camera cut");
++	Require(IsCameraCut(p0, f0, p_jump, f0), "teleport is camera cut");
++	Require(IsCameraCut(p0, f0, p0, f_flip), "180 deg snap is camera cut");
++}
++
++void TestFsrResetAndXessReuse() {
++	Require(FsrNeedsReset(0, 1, 0, 0, 2432, 1368, false), "first frame resets");
++	Require(!FsrNeedsReset(10, 11, 2432, 1368, 2432, 1368, false), "steady frame keeps history");
++	Require(FsrNeedsReset(10, 12, 2432, 1368, 2432, 1368, false), "frame gap resets");
++	Require(FsrNeedsReset(10, 11, 2432, 1368, 3328, 1872, false), "DRS size change resets FSR");
++	Require(FsrNeedsReset(10, 11, 2432, 1368, 2432, 1368, true), "camera cut resets FSR");
++
++	Require(XessCanReuseContext(3840, 2160, 1920, 1080, 3840, 2160, 2432, 1368, 3840, 2160),
++	        "XeSS reuses context inside preset min/max range");
++	Require(!XessCanReuseContext(3840, 2160, 2560, 1440, 3840, 2160, 1920, 1080, 3840, 2160),
++	        "XeSS does not reuse context below min range");
++	Require(!XessCanReuseContext(2432, 1368, 1920, 1080, 2432, 1368, 1920, 1080, 3840, 2160),
++	        "XeSS does not reuse context when output size changes");
++}
++
++} // namespace
++
++int main() {
++	TestProjectionExtraction();
++	TestCameraBasisAndCut();
++	TestFsrResetAndXessReuse();
++	std::printf("UpscalerCameraTests: all passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
