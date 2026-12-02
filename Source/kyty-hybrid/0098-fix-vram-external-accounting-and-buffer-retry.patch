@@ -1,0 +1,321 @@
+From 3d128c1df399435555fdda05ef83162e62e9cfb2 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 19:33:35 -0300
+Subject: [PATCH] Add KYTY_VRAM_ACCOUNT_EXTERNAL and
+ KYTY_BUFFER_RETRY_DEVICE_LOCAL policies
+
+---
+ .../host_gpu/renderer/cache/streamBuffer.cpp  | 81 ++++++++++++-------
+ src/graphics/host_gpu/vma.cpp                 | 28 ++++---
+ src/graphics/host_gpu/vramBudget.h            | 61 ++++++++++++++
+ tests/VramBudgetTests.cpp                     | 57 +++++++++++++
+ 4 files changed, 188 insertions(+), 39 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index 5955a30..67bd024 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -8,6 +8,7 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ #include "graphics/host_gpu/renderer/gpuOpProfiler.h"
++#include "graphics/host_gpu/vramBudget.h"
+ #include "graphics/host_gpu/vramStats.h"
+ 
+ #include <array>
+@@ -178,38 +179,58 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 		// Out of budget (VRAM full: a big texture pack, a smaller card). Not fatal: release what is
+ 		// only retained for reuse and retry, then retry past the budget. Windows (WDDM) then pages
+ 		// the allocation to system memory, slower but running.
++		// KYTY_BUFFER_RETRY_DEVICE_LOCAL=1 (default off): retry DEVICE_LOCAL without
++		// VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT before invoking relieve_memory_pressure, so a
++		// conservative VMA budget refusal does not evict GPU-modified textures when VRAM still fits.
++		static const bool retry_device_local_first = [] {
++			const auto* value = std::getenv("KYTY_BUFFER_RETRY_DEVICE_LOCAL");
++			return value != nullptr && std::strcmp(value, "1") == 0;
++		}();
+ 		graphics.LogMemoryBudget();
+-		const auto released = graphics.ReleaseRetainedMemory();
+-		result              = create();
+-		uint64_t evicted    = 0;
+-		if (result != vk::Result::eSuccess && graphics.relieve_memory_pressure) {
+-			// Free unused cached images now (TextureCache::RelieveMemoryPressure), then retry in video
+-			// memory before going past the budget or to system memory.
+-			evicted = graphics.relieve_memory_pressure(size + size / 2);
+-			if (evicted != 0) {
+-				(void)graphics.ReleaseRetainedMemory();
+-				result = create();
++		uint64_t released      = 0;
++		uint64_t evicted       = 0;
++		bool     over_budget   = false;
++		bool     system_memory = false;
++		const auto plan        = VramBudget::PlanBufferRecovery(retry_device_local_first);
++		for (const auto step: plan.steps) {
++			if (result == vk::Result::eSuccess) {
++				break;
++			}
++			switch (step) {
++			case VramBudget::BufferRecoveryAction::ReleaseRetained:
++				released = graphics.ReleaseRetainedMemory();
++				result   = create();
++				break;
++			case VramBudget::BufferRecoveryAction::EvictImages:
++				if (graphics.relieve_memory_pressure) {
++					// Free unused cached images now (TextureCache::RelieveMemoryPressure), then
++					// retry in video memory before going past the budget or to system memory.
++					evicted = graphics.relieve_memory_pressure(size + size / 2);
++					if (evicted != 0) {
++						(void)graphics.ReleaseRetainedMemory();
++						result = create();
++					}
++				}
++				break;
++			case VramBudget::BufferRecoveryAction::OverBudgetDeviceLocal:
++				allocation_info.flags &= ~static_cast<VmaAllocationCreateFlags>(
++				    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
++				result      = create();
++				over_budget = result == vk::Result::eSuccess;
++				break;
++			case VramBudget::BufferRecoveryAction::SystemMemoryFallback:
++				// Still refused (pcportastrobot #155: a 272 MB buffer at 4K on an 8 GB card ended
++				// the game with ErrorOutOfDeviceMemory): place it in system memory, as images do
++				// since 1.2.2. The GPU reads it over PCIe, slower, but the game goes on.
++				allocation_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
++				allocation_info.requiredFlags  = 0;
++				allocation_info.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++				allocation_info.flags &= ~static_cast<VmaAllocationCreateFlags>(
++				    VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT);
++				result        = create();
++				system_memory = result == vk::Result::eSuccess;
++				break;
+ 			}
+-		}
+-		bool over_budget    = false;
+-		bool system_memory  = false;
+-		if (result != vk::Result::eSuccess) {
+-			allocation_info.flags &= ~static_cast<VmaAllocationCreateFlags>(
+-			    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
+-			result      = create();
+-			over_budget = result == vk::Result::eSuccess;
+-		}
+-		if (result != vk::Result::eSuccess) {
+-			// Still refused (pcportastrobot #155: a 272 MB buffer at 4K on an 8 GB card ended the game
+-			// with ErrorOutOfDeviceMemory): place it in system memory, as images do since 1.2.2. The
+-			// GPU reads it over PCIe, slower, but the game goes on.
+-			allocation_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+-			allocation_info.requiredFlags  = 0;
+-			allocation_info.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+-			allocation_info.flags &= ~static_cast<VmaAllocationCreateFlags>(
+-			    VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT);
+-			result        = create();
+-			system_memory = result == vk::Result::eSuccess;
+ 		}
+ 		static std::atomic<uint32_t> reported {0};
+ 		if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+diff --git a/src/graphics/host_gpu/vma.cpp b/src/graphics/host_gpu/vma.cpp
+index 5864ea9..28cf8d1 100644
+--- a/src/graphics/host_gpu/vma.cpp
++++ b/src/graphics/host_gpu/vma.cpp
+@@ -20,7 +20,10 @@
+ #include "common/logging/log.h"
+ #include "common/profiler.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/dlss.h"
++#include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/xess.h"
+ #include "graphics/host_gpu/vramBudget.h"
+ #include "graphics/host_gpu/vramStats.h"
+ 
+@@ -63,6 +66,16 @@ uint64_t BudgetCapBytes() {
+ // ~25 2048^2 BC7 images. KYTY_NATIVE_IMAGE_POOL=0 disables the pool (it is on by default);
+ // KYTY_NATIVE_IMAGE_POOL_MB (default 1024, at most an eighth of the device budget) and
+ // KYTY_NATIVE_IMAGE_POOL_COUNT (default 1024) bound the retained images.
++// KYTY_VRAM_ACCOUNT_EXTERNAL=1 (default off): include DLSS-G, DLSS, FSR upscaling and XeSS in
++// the discrete VRAM budget reserve and halve the retired-image pool ceiling on <=8 GiB budgets.
++bool VramAccountExternalEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_VRAM_ACCOUNT_EXTERNAL");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	return enabled;
++}
++
+ uint64_t RetiredImageByteLimit(uint64_t budget) {
+ 	static const uint64_t configured = [] {
+ 		const auto* value = std::getenv("KYTY_NATIVE_IMAGE_POOL_MB");
+@@ -70,7 +83,7 @@ uint64_t RetiredImageByteLimit(uint64_t budget) {
+ 	}();
+ 	// The driver budget can shrink when another application starts using VRAM.
+ 	// Cache only the configured ceiling, never the first device budget.
+-	return budget != 0 ? std::min(configured, budget / 8) : configured;
++	return VramBudget::RetiredImagePoolLimitBytes(configured, budget, VramAccountExternalEnabled());
+ }
+ 
+ size_t RetiredImageCountLimit() {
+@@ -902,14 +915,11 @@ uint64_t GraphicContext::GetTotalMemoryBudget(uint64_t* usage_out) const {
+ 		budget = std::min(budget, cap);
+ 	}
+ 	if (discrete) {
+-		uint64_t reserve = std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
+-		// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's frame generation context and swapchain, the
+-		// copies of depth and motion vectors, and DLSS's own memory are allocated outside the
+-		// caches that plan with this budget. As much again is left for them, so that the image
+-		// cache does not fill the card to the point where the driver moves memory off it.
+-		if (Fsr::FrameGenRequested()) {
+-			reserve += std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
+-		}
++		const bool upscaler_requested =
++		    Dlss::Requested() || Fsr::Requested() || Xess::Requested();
++		const uint64_t reserve = VramBudget::DiscreteReserveBytes(
++		    budget, Fsr::FrameGenRequested(), FrameGen::Requested(), upscaler_requested,
++		    VramAccountExternalEnabled());
+ 		return budget - reserve;
+ 	}
+ 	constexpr uint64_t system_reserve = 8ull * 1024 * 1024 * 1024;
+diff --git a/src/graphics/host_gpu/vramBudget.h b/src/graphics/host_gpu/vramBudget.h
+index f9ed107..07f09da 100644
+--- a/src/graphics/host_gpu/vramBudget.h
++++ b/src/graphics/host_gpu/vramBudget.h
+@@ -73,6 +73,67 @@ struct ImagePlan {
+ 	return PlanImages(budget, usage, age_frames);
+ }
+ 
++// KYTY_VRAM_ACCOUNT_EXTERNAL=1 (default off): account for all external upscaler/frame-gen VRAM
++// footprints (DLSS-G, DLSS, FSR, XeSS, in addition to FSR-FG) when computing the discrete GPU
++// planning budget, and tighten the retired-image pool ceiling on <=8 GiB planning budgets.
++[[nodiscard]] constexpr uint64_t DiscreteReserveBytes(uint64_t raw_budget, bool fsr_fg_requested,
++                                                      bool dlss_fg_requested,
++                                                      bool upscaler_requested,
++                                                      bool account_external) noexcept {
++	constexpr uint64_t kOneGiB  = 1024ull * 1024 * 1024;
++	constexpr uint64_t kHalfGiB = 512ull * 1024 * 1024;
++	uint64_t           reserve  = std::min<uint64_t>(raw_budget / 8, kOneGiB);
++	if (fsr_fg_requested || (account_external && dlss_fg_requested)) {
++		reserve += std::min<uint64_t>(raw_budget / 8, kOneGiB);
++	} else if (account_external && upscaler_requested) {
++		reserve += std::min<uint64_t>(raw_budget / 16, kHalfGiB);
++	}
++	return std::min(reserve, raw_budget / 2);
++}
++
++[[nodiscard]] constexpr uint64_t RetiredImagePoolLimitBytes(uint64_t configured_bytes,
++                                                            uint64_t planning_budget,
++                                                            bool     account_external) noexcept {
++	constexpr uint64_t kEightGiB = 8ull * 1024 * 1024 * 1024;
++	if (planning_budget == 0) {
++		return configured_bytes;
++	}
++	const uint64_t divisor = (account_external && planning_budget <= kEightGiB) ? 16ull : 8ull;
++	return std::min(configured_bytes, planning_budget / divisor);
++}
++
++// Recovery order for Buffer::Buffer allocation failures (streamBuffer.cpp):
++// - Legacy (retry_device_local_first=false): ReleaseRetained -> EvictImages -> OverBudgetDeviceLocal -> Sysmem.
++// - KYTY_BUFFER_RETRY_DEVICE_LOCAL=1 (true): ReleaseRetained -> OverBudgetDeviceLocal -> EvictImages -> Sysmem,
++//   avoiding destructive GPU-modified texture eviction when physical VRAM still fits the buffer.
++enum class BufferRecoveryAction : uint8_t {
++	ReleaseRetained       = 0,
++	EvictImages           = 1,
++	OverBudgetDeviceLocal = 2,
++	SystemMemoryFallback  = 3,
++};
++
++struct BufferRecoveryPlan {
++	BufferRecoveryAction steps[4];
++};
++
++[[nodiscard]] constexpr BufferRecoveryPlan PlanBufferRecovery(bool retry_device_local_first) noexcept {
++	if (retry_device_local_first) {
++		return {{
++		    BufferRecoveryAction::ReleaseRetained,
++		    BufferRecoveryAction::OverBudgetDeviceLocal,
++		    BufferRecoveryAction::EvictImages,
++		    BufferRecoveryAction::SystemMemoryFallback,
++		}};
++	}
++	return {{
++	    BufferRecoveryAction::ReleaseRetained,
++	    BufferRecoveryAction::EvictImages,
++	    BufferRecoveryAction::OverBudgetDeviceLocal,
++	    BufferRecoveryAction::SystemMemoryFallback,
++	}};
++}
++
+ } // namespace Libs::Graphics::VramBudget
+ 
+ #endif /* EMULATOR_SRC_GRAPHICS_HOST_GPU_VRAMBUDGET_H_ */
+diff --git a/tests/VramBudgetTests.cpp b/tests/VramBudgetTests.cpp
+index d5edbe2..d214a51 100644
+--- a/tests/VramBudgetTests.cpp
++++ b/tests/VramBudgetTests.cpp
+@@ -69,12 +69,69 @@ void TestPendingRetirements() {
+ 	Expect(!PlanImagesWithRetirements(0, usage, 0, 0).retire, "no reported budget");
+ }
+ 
++void TestExternalReserveAndPoolLimit() {
++	// Default (account_external=false): preserves legacy behaviour (only FSR-FG adds a reserve).
++	Expect(DiscreteReserveBytes(8 * GiB, false, true, true, false) == GiB,
++	       "default ignores DLSS-G and upscalers");
++	Expect(DiscreteReserveBytes(8 * GiB, true, false, false, false) == 2 * GiB,
++	       "default reserves extra 1/8 for FSR-FG");
++	Expect(DiscreteReserveBytes(16 * GiB, true, false, false, false) == 2 * GiB,
++	       "default caps base and FSR-FG reserve at 1 GiB each");
++
++	// Opt-in (account_external=true): DLSS-G gets the same FG reserve as FSR-FG; upscalers alone
++	// reserve min(budget/16, 512 MiB).
++	Expect(DiscreteReserveBytes(8 * GiB, false, true, true, true) == 2 * GiB,
++	       "external accounting reserves for DLSS-G on 8 GB");
++	Expect(DiscreteReserveBytes(16 * GiB, false, true, true, true) == 2 * GiB,
++	       "external accounting caps DLSS-G reserve on 16 GB");
++	Expect(DiscreteReserveBytes(8 * GiB, false, false, true, true) == GiB + 512 * MiB,
++	       "external accounting reserves 512 MiB for upscaler on 8 GB");
++	Expect(DiscreteReserveBytes(6 * GiB, false, false, true, true) == 768 * MiB + 384 * MiB,
++	       "external accounting scales upscaler reserve on 6 GB");
++	Expect(DiscreteReserveBytes(16 * GiB, false, false, true, true) == GiB + 512 * MiB,
++	       "external accounting caps upscaler reserve at 512 MiB on 16 GB");
++	Expect(DiscreteReserveBytes(8 * GiB, false, false, false, true) == GiB,
++	       "external accounting adds nothing when no upscaler or FG is requested");
++
++	// Native image pool ceiling: <=8 GiB planning budgets halve from 1/8 to 1/16 when opt-in.
++	Expect(RetiredImagePoolLimitBytes(GiB, 6 * GiB, false) == 768 * MiB,
++	       "default pool cap is 1/8 on 6 GiB");
++	Expect(RetiredImagePoolLimitBytes(GiB, 6 * GiB, true) == 384 * MiB,
++	       "external accounting halves pool cap to 1/16 on 6 GiB");
++	Expect(RetiredImagePoolLimitBytes(GiB, 8 * GiB, true) == 512 * MiB,
++	       "external accounting halves pool cap to 1/16 on 8 GiB");
++	Expect(RetiredImagePoolLimitBytes(GiB, 10 * GiB, true) == GiB,
++	       "external accounting keeps configured cap on >8 GiB");
++	Expect(RetiredImagePoolLimitBytes(256 * MiB, 6 * GiB, true) == 256 * MiB,
++	       "explicit lower configured cap still wins");
++	Expect(RetiredImagePoolLimitBytes(GiB, 0, true) == GiB,
++	       "zero budget keeps configured cap");
++}
++
++void TestBufferRecoveryOrder() {
++	const auto legacy = PlanBufferRecovery(false);
++	Expect(legacy.steps[0] == BufferRecoveryAction::ReleaseRetained &&
++	           legacy.steps[1] == BufferRecoveryAction::EvictImages &&
++	           legacy.steps[2] == BufferRecoveryAction::OverBudgetDeviceLocal &&
++	           legacy.steps[3] == BufferRecoveryAction::SystemMemoryFallback,
++	       "legacy buffer recovery preserves original order");
++
++	const auto retry = PlanBufferRecovery(true);
++	Expect(retry.steps[0] == BufferRecoveryAction::ReleaseRetained &&
++	           retry.steps[1] == BufferRecoveryAction::OverBudgetDeviceLocal &&
++	           retry.steps[2] == BufferRecoveryAction::EvictImages &&
++	           retry.steps[3] == BufferRecoveryAction::SystemMemoryFallback,
++	       "KYTY_BUFFER_RETRY_DEVICE_LOCAL tries over-budget device-local before image eviction");
++}
++
+ } // namespace
+ 
+ int main() {
+ 	TestMarks();
+ 	TestPlans();
+ 	TestPendingRetirements();
++	TestExternalReserveAndPoolLimit();
++	TestBufferRecoveryOrder();
+ 	if (g_failures != 0) {
+ 		std::printf("%d failure(s)\n", g_failures);
+ 		return 1;
