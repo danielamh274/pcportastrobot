@@ -1,0 +1,603 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 04:35:33 -0300
+Subject: [PATCH] fix(dlss): pass frame time delta, support opt-in 1:1 DLAA,
+ and log resolution histogram
+
+Populate eval.InFrameTimeDeltaInMsec (clamped 1..100 ms, 16.7 ms on first/reset frame) in TryDlssUpscale so NGX AutoExposure and temporal adaptation receive real frame deltas instead of 0.0f. Add opt-in ASTROHYBRID_DLSS_AUTO_DLAA=1 (default 0) with per-(output size, perf/quality) slot caching so 1:1 frames promote to DLAA without recreating NGX features on DRS transitions. Log loaded nvngx_dlss.dll PE version and replace last-frame-only size prints in DLSS/FSR/XeSS 10s summaries with a fixed-capacity per-window resolution histogram.
+---
+ CMakeLists.txt                                |   5 +
+ src/graphics/host_gpu/renderer/dlss.cpp       |  84 +++++----
+ src/graphics/host_gpu/renderer/dlss.h         |   8 +-
+ src/graphics/host_gpu/renderer/fsr.inc        |   8 +-
+ .../host_gpu/renderer/upscalerStats.h         | 164 ++++++++++++++++++
+ src/graphics/host_gpu/renderer/xess.cpp       |  14 +-
+ tests/UpscalerStatsTests.cpp                  |  99 +++++++++++
+ 7 files changed, 343 insertions(+), 39 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/upscalerStats.h
+ create mode 100644 tests/UpscalerStatsTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..e90947e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1091,6 +1091,10 @@ add_executable(occlusion_query_state_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/O
+ target_include_directories(occlusion_query_state_tests PRIVATE ${inc_headers})
+ add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_tests>)
+ 
++add_executable(upscaler_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UpscalerStatsTests.cpp")
++target_include_directories(upscaler_stats_tests PRIVATE ${inc_headers})
++add_test(NAME upscaler_stats COMMAND $<TARGET_FILE:upscaler_stats_tests>)
++
+ # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
+ add_executable(binding_path_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
+@@ -2469,6 +2473,7 @@ if(BUILD_TESTING)
+ 		lod_stats_report_tests
+ 		occlusion_pairs_tests
+ 		occlusion_query_state_tests
++		upscaler_stats_tests
+ 		game_patch_filter_tests
+ 		u59_preset_tests
+ 		lru_cache_tests
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index a798a5c..327d296 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/dlss.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/upscalerStats.h"
+ #include "graphics/host_gpu/renderer/xess.h"
+ 
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+@@ -216,6 +217,7 @@ struct State {
+ 	uint64_t pass_hash = 0x2936e5eca99d75e7ull;
+ 	float    jitter_sign = 1.0f;
+ 	bool     depth_inverted = false;
++	bool     auto_dlaa      = false;
+ 	int      quality = 0; // 0 quality, 1 balanced, 2 performance, 3 dlaa
+ 	std::array<DepthPair, 16> depth_pairs {};
+ 	uint32_t depth_next = 0;
+@@ -223,22 +225,26 @@ struct State {
+ 	bool     ready      = false;
+ #if KYTY_NGX
+ 	NVSDK_NGX_Parameter* params = nullptr;
+-	// One DLSS feature per output size (TryDlssUpscale).
++	// One DLSS feature per (output size, perf/quality family) so 1:1 auto-DLAA and DRS scaled
++	// frames can coexist without recreating NGX features on resolution changes (TryDlssUpscale).
+ 	struct Slot {
+-		NVSDK_NGX_Handle* feature    = nullptr;
+-		uint32_t          in_w       = 0;
+-		uint32_t          in_h       = 0;
+-		uint32_t          out_w      = 0;
+-		uint32_t          out_h      = 0;
+-		uint32_t          last_frame = 0;
+-		uint64_t          last_use   = 0;
++		NVSDK_NGX_Handle* feature      = nullptr;
++		uint32_t          in_w         = 0;
++		uint32_t          in_h         = 0;
++		uint32_t          out_w        = 0;
++		uint32_t          out_h        = 0;
++		int               perf_quality = 0;
++		uint32_t          last_frame   = 0;
++		int64_t           last_eval_ns = 0;
++		uint64_t          last_use     = 0;
+ 	};
+-	std::array<Slot, 4> slots {};
++	std::array<Slot, 6> slots {};
+ 	uint64_t            use_counter = 0;
+ #endif
+ 	uint32_t feature_in_w = 0, feature_in_h = 0, feature_out_w = 0, feature_out_h = 0;
+ 	uint32_t last_frame = 0;
+ 	uint64_t evaluations = 0;
++	UpscalerStats::ResolutionHistogram histogram;
+ 	std::array<uint64_t, static_cast<size_t>(Fallback::Count)> fallbacks {};
+ 	int64_t  print_ns = 0;
+ 	float    last_jitter[2] {};
+@@ -256,6 +262,11 @@ State& Get() {
+ 		if (const char* value = std::getenv("ASTROHYBRID_DLSS_DEPTH_INVERTED"); value != nullptr) {
+ 			s.depth_inverted = std::strcmp(value, "0") != 0;
+ 		}
++		// ASTROHYBRID_DLSS_AUTO_DLAA=1 (default 0): use the DLAA preset family automatically on
++		// 1:1 frames (in == out) instead of evaluating a scaled quality preset at native resolution.
++		if (const char* value = std::getenv("ASTROHYBRID_DLSS_AUTO_DLAA"); value != nullptr) {
++			s.auto_dlaa = std::strcmp(value, "1") == 0;
++		}
+ 		if (const char* value = std::getenv("ASTROHYBRID_DLSS_QUALITY"); value != nullptr) {
+ 			s.quality = std::strcmp(value, "balanced") == 0      ? 1
+ 			            : std::strcmp(value, "performance") == 0 ? 2
+@@ -289,12 +300,14 @@ void Summary(State& s) {
+ 			text += " " + std::string(FALLBACK_NAMES[i]) + "=" + std::to_string(s.fallbacks[i]);
+ 		}
+ 	}
+-	std::printf("DLSS 10s: evaluations %llu (%ux%u -> %ux%u, jitter %.3f %.3f px) | game pass kept:%s\n",
+-	            static_cast<unsigned long long>(s.evaluations), s.feature_in_w, s.feature_in_h,
+-	            s.feature_out_w, s.feature_out_h, static_cast<double>(s.last_jitter[0]),
+-	            static_cast<double>(s.last_jitter[1]), text.empty() ? " none" : text.c_str());
++	const auto sizes = s.histogram.Format(s.feature_in_w, s.feature_in_h, s.feature_out_w, s.feature_out_h);
++	std::printf("DLSS 10s: evaluations %llu (%s, jitter %.3f %.3f px) | game pass kept:%s\n",
++	            static_cast<unsigned long long>(s.evaluations), sizes.c_str(),
++	            static_cast<double>(s.last_jitter[0]), static_cast<double>(s.last_jitter[1]),
++	            text.empty() ? " none" : text.c_str());
+ 	std::fflush(stdout);
+ 	s.evaluations = 0;
++	s.histogram.Clear();
+ 	s.fallbacks   = {};
+ }
+ 
+@@ -609,9 +622,12 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 			NVSDK_NGX_Parameter_GetI(s.params, NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver,
+ 			                         &needs_driver);
+ 			s.ready = available != 0;
+-			std::printf("DLSS: NGX initialised, Super Resolution %s%s\n",
++			const auto dll_version = UpscalerStats::QueryLoadedDllVersion(L"nvngx_dlss.dll");
++			std::printf("DLSS: NGX initialised, Super Resolution %s%s%s%s\n",
+ 			            available != 0 ? "available" : "NOT available",
+-			            needs_driver != 0 ? " (driver update needed)" : "");
++			            needs_driver != 0 ? " (driver update needed)" : "",
++			            dll_version.empty() ? "" : ", nvngx_dlss.dll ",
++			            dll_version.empty() ? "" : dll_version.c_str());
+ 			std::fflush(stdout);
+ 		}
+ 	}
+@@ -639,9 +655,12 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		}
+ 		old = State::Slot {};
+ 	};
++	const int effective_quality =
++	    UpscalerStats::EffectiveDlssQuality(s.quality, s.auto_dlaa, in_w, in_h, out_w, out_h);
+ 	State::Slot* slot = nullptr;
+ 	for (auto& candidate: s.slots) {
+-		if (candidate.feature != nullptr && candidate.out_w == out_w && candidate.out_h == out_h) {
++		if (candidate.feature != nullptr && candidate.out_w == out_w && candidate.out_h == out_h &&
++		    candidate.perf_quality == effective_quality) {
+ 			slot = &candidate;
+ 			break;
+ 		}
+@@ -675,10 +694,10 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 		create.Feature.InTargetWidth  = out_w;
+ 		create.Feature.InTargetHeight = out_h;
+ 		create.Feature.InPerfQualityValue =
+-		    s.quality == 1   ? NVSDK_NGX_PerfQuality_Value_Balanced
+-		    : s.quality == 2 ? NVSDK_NGX_PerfQuality_Value_MaxPerf
+-		    : s.quality == 3 ? NVSDK_NGX_PerfQuality_Value_DLAA
+-		                     : NVSDK_NGX_PerfQuality_Value_MaxQuality;
++		    effective_quality == 1   ? NVSDK_NGX_PerfQuality_Value_Balanced
++		    : effective_quality == 2 ? NVSDK_NGX_PerfQuality_Value_MaxPerf
++		    : effective_quality == 3 ? NVSDK_NGX_PerfQuality_Value_DLAA
++		                             : NVSDK_NGX_PerfQuality_Value_MaxQuality;
+ 		create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR |
+ 		                              NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+ 		                              NVSDK_NGX_DLSS_Feature_Flags_MVJittered |
+@@ -695,14 +714,16 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 			s.ready = false;
+ 			return Fail(s, Fallback::CreateFailed);
+ 		}
+-		slot->feature = created;
+-		slot->in_w    = max_w;
+-		slot->in_h    = max_h;
+-		slot->out_w   = out_w;
+-		slot->out_h   = out_h;
+-		std::printf("DLSS: Super Resolution feature created, up to %ux%u -> %ux%u, preset family %d, "
++		slot->feature      = created;
++		slot->in_w         = max_w;
++		slot->in_h         = max_h;
++		slot->out_w        = out_w;
++		slot->out_h        = out_h;
++		slot->perf_quality = effective_quality;
++		std::printf("DLSS: Super Resolution feature created, up to %ux%u -> %ux%u, preset family %d%s, "
+ 		            "depth inverted %d, jitter sign %+.0f\n",
+-		            max_w, max_h, out_w, out_h, s.quality, s.depth_inverted ? 1 : 0,
++		            max_w, max_h, out_w, out_h, effective_quality,
++		            effective_quality != s.quality ? " (auto-DLAA)" : "", s.depth_inverted ? 1 : 0,
+ 		            static_cast<double>(s.jitter_sign));
+ 		std::fflush(stdout);
+ 	}
+@@ -763,9 +784,13 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	eval.InJitterOffsetY   = s.jitter_sign * jitter_uv[1] * static_cast<float>(in_h);
+ 	eval.InMVScaleX        = -static_cast<float>(in_w);
+ 	eval.InMVScaleY        = -static_cast<float>(in_h);
++	const auto now = NowNs();
++	const bool reset = slot->last_frame == 0 || frame != slot->last_frame + 1;
+ 	eval.InRenderSubrectDimensions = {in_w, in_h};
+-	eval.InReset = (slot->last_frame == 0 || frame != slot->last_frame + 1) ? 1 : 0;
+-	slot->last_frame = frame;
++	eval.InReset                   = reset ? 1 : 0;
++	eval.InFrameTimeDeltaInMsec    = UpscalerStats::FrameTimeDeltaMs(slot->last_eval_ns, now, reset);
++	slot->last_frame               = frame;
++	slot->last_eval_ns             = now;
+ 	s.last_jitter[0] = eval.InJitterOffsetX;
+ 	s.last_jitter[1] = eval.InJitterOffsetY;
+ 	const auto result =
+@@ -790,6 +815,7 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	out.NoteContentWrite();
+ 	cache.CommitGpuWrite(out);
+ 	s.evaluations++;
++	s.histogram.Record(in_w, in_h, out_w, out_h);
+ 	Summary(s);
+ 	return true;
+ #endif
+diff --git a/src/graphics/host_gpu/renderer/dlss.h b/src/graphics/host_gpu/renderer/dlss.h
+index b8606f6..102b9d7 100644
+--- a/src/graphics/host_gpu/renderer/dlss.h
++++ b/src/graphics/host_gpu/renderer/dlss.h
+@@ -28,9 +28,11 @@
+ // it free: run with ASTROHYBRID_CUDA_HOLE=1 (AnyPS5 libc, 0xDC00000000-0xEC00000000), otherwise
+ // device creation fails with the extension (ASTROHYBRID_DLSS_PROBE=1 reports it).
+ // Options: ASTROHYBRID_DLSS_QUALITY=quality|balanced|performance|dlaa (the DLSS preset family;
+-// default quality); ASTROHYBRID_DLSS_JITTER_SIGN=1|-1 (default 1); ASTROHYBRID_DLSS_DEPTH_INVERTED=1|0
+-// (default 0: the game's projection maps the near plane to depth 0); ASTROHYBRID_DLSS_PATH: the folder holding nvngx_dlss.dll.
+-// One "DLSS 10s:" console line every 10 s with evaluations and fallbacks by reason.
++// default quality); ASTROHYBRID_DLSS_AUTO_DLAA=1 (default 0: promote 1:1 frames where in == out to
++// the DLAA preset family in a separate slot); ASTROHYBRID_DLSS_JITTER_SIGN=1|-1 (default 1);
++// ASTROHYBRID_DLSS_DEPTH_INVERTED=1|0 (default 0: the game's projection maps the near plane to depth 0);
++// ASTROHYBRID_DLSS_PATH: the folder holding nvngx_dlss.dll.
++// One "DLSS 10s:" console line every 10 s with evaluations, per-window in->out histogram and fallbacks by reason.
+ namespace Libs::Graphics::Dlss {
+ 
+ [[nodiscard]] bool Requested();
+diff --git a/src/graphics/host_gpu/renderer/fsr.inc b/src/graphics/host_gpu/renderer/fsr.inc
+index 463e8e7..22bbd50 100644
+--- a/src/graphics/host_gpu/renderer/fsr.inc
++++ b/src/graphics/host_gpu/renderer/fsr.inc
+@@ -54,6 +54,7 @@ struct FsrState {
+ 	uint32_t                 last_frame   = 0;
+ 	int64_t                  last_eval_ns = 0;
+ 	uint64_t                 evaluations  = 0;
++	UpscalerStats::ResolutionHistogram histogram;
+ 	std::array<uint64_t, static_cast<size_t>(Fallback::Count)> fallbacks {};
+ 	int64_t                  print_ns = 0;
+ };
+@@ -88,12 +89,14 @@ void FsrSummary(FsrState& s) {
+ 			text += " " + std::string(FALLBACK_NAMES[i]) + "=" + std::to_string(s.fallbacks[i]);
+ 		}
+ 	}
+-	std::printf("FSR 10s: %s, evaluations %llu (%ux%u -> %ux%u) | game pass kept:%s\n",
++	const auto sizes = s.histogram.Format(s.in_w, s.in_h, s.out_w, s.out_h);
++	std::printf("FSR 10s: %s, evaluations %llu (%s) | game pass kept:%s\n",
+ 	            s.version_used.empty() ? "not created" : s.version_used.c_str(),
+-	            static_cast<unsigned long long>(s.evaluations), s.in_w, s.in_h, s.out_w, s.out_h,
++	            static_cast<unsigned long long>(s.evaluations), sizes.c_str(),
+ 	            text.empty() ? " none" : text.c_str());
+ 	std::fflush(stdout);
+ 	s.evaluations = 0;
++	s.histogram.Clear();
+ 	s.fallbacks   = {};
+ }
+ 
+@@ -408,6 +411,7 @@ bool RenderExecutor::TryFsrUpscale(CommandBuffer& buffer, PreparedBindings& pixe
+ 	out.NoteContentWrite();
+ 	cache.CommitGpuWrite(out);
+ 	s.evaluations++;
++	s.histogram.Record(in_w, in_h, out_w, out_h);
+ 	FsrSummary(s);
+ 	return true;
+ #endif
+diff --git a/src/graphics/host_gpu/renderer/upscalerStats.h b/src/graphics/host_gpu/renderer/upscalerStats.h
+new file mode 100644
+index 0000000..e38c9c7
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/upscalerStats.h
+@@ -0,0 +1,164 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERSTATS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERSTATS_H_
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
++
++namespace Libs::Graphics::UpscalerStats {
++
++// Fixed-capacity per-window histogram of upscaler (in -> out) sizes (zero heap allocations in the
++// hot evaluation path). Reports the real distribution across dynamic-resolution transitions rather
++// than only the last frame of the 10 s window.
++struct ResolutionHistogram {
++	struct Entry {
++		uint32_t in_w  = 0;
++		uint32_t in_h  = 0;
++		uint32_t out_w = 0;
++		uint32_t out_h = 0;
++		uint64_t count = 0;
++	};
++	static constexpr size_t CAPACITY = 8;
++
++	std::array<Entry, CAPACITY> entries {};
++	size_t                      used     = 0;
++	uint64_t                    overflow = 0;
++
++	void Record(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) noexcept {
++		for (size_t i = 0; i < used; i++) {
++			auto& e = entries[i];
++			if (e.in_w == in_w && e.in_h == in_h && e.out_w == out_w && e.out_h == out_h) {
++				e.count++;
++				return;
++			}
++		}
++		if (used < CAPACITY) {
++			entries[used++] = {in_w, in_h, out_w, out_h, 1};
++		} else {
++			overflow++;
++		}
++	}
++
++	void Clear() noexcept {
++		used     = 0;
++		overflow = 0;
++	}
++
++	[[nodiscard]] std::string Format(uint32_t fallback_in_w, uint32_t fallback_in_h,
++	                                 uint32_t fallback_out_w, uint32_t fallback_out_h) const {
++		char buf[96];
++		if (used == 0) {
++			std::snprintf(buf, sizeof(buf), "%ux%u -> %ux%u", fallback_in_w, fallback_in_h,
++			              fallback_out_w, fallback_out_h);
++			return buf;
++		}
++		if (used == 1 && overflow == 0) {
++			const auto& e = entries[0];
++			std::snprintf(buf, sizeof(buf), "%ux%u -> %ux%u", e.in_w, e.in_h, e.out_w, e.out_h);
++			return buf;
++		}
++		std::array<Entry, CAPACITY> sorted = entries;
++		std::sort(sorted.begin(), sorted.begin() + static_cast<std::ptrdiff_t>(used),
++		          [](const Entry& a, const Entry& b) { return a.count > b.count; });
++		std::string result;
++		for (size_t i = 0; i < used; i++) {
++			const auto& e = sorted[i];
++			std::snprintf(buf, sizeof(buf), "%s%ux%u->%ux%u (%llu)", i == 0 ? "" : ", ", e.in_w, e.in_h,
++			              e.out_w, e.out_h, static_cast<unsigned long long>(e.count));
++			result += buf;
++		}
++		if (overflow != 0) {
++			std::snprintf(buf, sizeof(buf), ", +%llu other", static_cast<unsigned long long>(overflow));
++			result += buf;
++		}
++		return result;
++	}
++};
++
++// Frame time delta in milliseconds for NGX/FFX temporal auto-exposure and denoising adaptation.
++// Clamped to [1.0, 100.0] ms; defaults to 16.7 ms on first evaluation or after a history reset.
++[[nodiscard]] inline float FrameTimeDeltaMs(int64_t previous_ns, int64_t now_ns, bool reset) noexcept {
++	if (reset || previous_ns == 0 || now_ns <= previous_ns) {
++		return 16.7f;
++	}
++	const float ms = static_cast<float>(static_cast<double>(now_ns - previous_ns) / 1.0e6);
++	return std::clamp(ms, 1.0f, 100.0f);
++}
++
++// Effective DLSS perf/quality family: promotes 1:1 frames (in == out) to DLAA (3) when opt-in
++// ASTROHYBRID_DLSS_AUTO_DLAA=1 is active, without perturbing scaled frames.
++[[nodiscard]] inline int EffectiveDlssQuality(int configured_quality, bool auto_dlaa, uint32_t in_w,
++                                              uint32_t in_h, uint32_t out_w, uint32_t out_h) noexcept {
++	if (auto_dlaa && in_w != 0 && in_h != 0 && in_w == out_w && in_h == out_h) {
++		return 3; // NVSDK_NGX_PerfQuality_Value_DLAA
++	}
++	return configured_quality;
++}
++
++#if defined(_WIN32)
++// Queries the PE file version (e.g. "310.9.16.0") of an already-loaded DLL via version.dll loaded
++// dynamically, so no extra link dependency is introduced. Returns empty string if unavailable.
++[[nodiscard]] inline std::string QueryLoadedDllVersion(const wchar_t* module_name) {
++	HMODULE target = GetModuleHandleW(module_name);
++	if (target == nullptr) {
++		return {};
++	}
++	wchar_t path[MAX_PATH] {};
++	if (GetModuleFileNameW(target, path, MAX_PATH) == 0) {
++		return {};
++	}
++	HMODULE version_dll = LoadLibraryA("version.dll");
++	if (version_dll == nullptr) {
++		return {};
++	}
++	using FnGetSize = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
++	using FnGetInfo = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
++	using FnQuery   = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
++	const auto get_size = reinterpret_cast<FnGetSize>(
++	    reinterpret_cast<void*>(GetProcAddress(version_dll, "GetFileVersionInfoSizeW")));
++	const auto get_info = reinterpret_cast<FnGetInfo>(
++	    reinterpret_cast<void*>(GetProcAddress(version_dll, "GetFileVersionInfoW")));
++	const auto query = reinterpret_cast<FnQuery>(
++	    reinterpret_cast<void*>(GetProcAddress(version_dll, "VerQueryValueW")));
++	std::string result;
++	if (get_size != nullptr && get_info != nullptr && query != nullptr) {
++		DWORD       handle = 0;
++		const DWORD bytes  = get_size(path, &handle);
++		if (bytes != 0) {
++			std::vector<uint8_t> data(bytes);
++			VS_FIXEDFILEINFO*    fixed = nullptr;
++			UINT                 len   = 0;
++			if (get_info(path, 0, bytes, data.data()) != 0 &&
++			    query(data.data(), L"\\", reinterpret_cast<LPVOID*>(&fixed), &len) != 0 &&
++			    fixed != nullptr && len >= sizeof(VS_FIXEDFILEINFO)) {
++				char buf[64];
++				std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u",
++				              static_cast<unsigned>(HIWORD(fixed->dwFileVersionMS)),
++				              static_cast<unsigned>(LOWORD(fixed->dwFileVersionMS)),
++				              static_cast<unsigned>(HIWORD(fixed->dwFileVersionLS)),
++				              static_cast<unsigned>(LOWORD(fixed->dwFileVersionLS)));
++				result = buf;
++			}
++		}
++	}
++	FreeLibrary(version_dll);
++	return result;
++}
++#endif
++
++} // namespace Libs::Graphics::UpscalerStats
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERSTATS_H_
+diff --git a/src/graphics/host_gpu/renderer/xess.cpp b/src/graphics/host_gpu/renderer/xess.cpp
+index 1d9cca8..1236a35 100644
+--- a/src/graphics/host_gpu/renderer/xess.cpp
++++ b/src/graphics/host_gpu/renderer/xess.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/xess.h"
+ 
+ #include "common/threads.h"
++#include "graphics/host_gpu/renderer/upscalerStats.h"
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+@@ -233,6 +234,7 @@ struct State {
+ 
+ 	uint32_t last_frame = 0;
+ 	uint64_t executions = 0;
++	UpscalerStats::ResolutionHistogram histogram;
+ 	std::array<uint64_t, static_cast<size_t>(Fallback::Count)> fallbacks {};
+ 	int64_t  print_ns = 0;
+ 	float    last_jitter[2] {};
+@@ -302,13 +304,14 @@ void Summary(State& s) {
+ 		}
+ 	}
+ 	const auto& c = s.current;
+-	std::printf("XeSS 10s: executions %llu (%ux%u -> %ux%u, %s, jitter %.3f %.3f px) | game pass kept:%s\n",
+-	            static_cast<unsigned long long>(s.executions), c ? c->in_w : 0, c ? c->in_h : 0,
+-	            c ? c->out_w : 0, c ? c->out_h : 0, c ? QualityName(c->quality.load()) : "-",
+-	            static_cast<double>(s.last_jitter[0]), static_cast<double>(s.last_jitter[1]),
+-	            text.empty() ? " none" : text.c_str());
++	const auto  sizes = s.histogram.Format(c ? c->in_w : 0, c ? c->in_h : 0, c ? c->out_w : 0, c ? c->out_h : 0);
++	std::printf("XeSS 10s: executions %llu (%s, %s, jitter %.3f %.3f px) | game pass kept:%s\n",
++	            static_cast<unsigned long long>(s.executions), sizes.c_str(),
++	            c ? QualityName(c->quality.load()) : "-", static_cast<double>(s.last_jitter[0]),
++	            static_cast<double>(s.last_jitter[1]), text.empty() ? " none" : text.c_str());
+ 	std::fflush(stdout);
+ 	s.executions = 0;
++	s.histogram.Clear();
+ 	s.fallbacks  = {};
+ }
+ 
+@@ -978,6 +981,7 @@ bool RenderExecutor::TryXessUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	out.NoteContentWrite();
+ 	cache.CommitGpuWrite(out);
+ 	s.executions++;
++	s.histogram.Record(in_w, in_h, out_w, out_h);
+ 	Summary(s);
+ 	return true;
+ }
+diff --git a/tests/UpscalerStatsTests.cpp b/tests/UpscalerStatsTests.cpp
+new file mode 100644
+index 0000000..49bf8d7
+--- /dev/null
++++ b/tests/UpscalerStatsTests.cpp
+@@ -0,0 +1,99 @@
++#include "graphics/host_gpu/renderer/upscalerStats.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace {
++
++using namespace Libs::Graphics::UpscalerStats;
++
++void ExpectStr(const std::string& actual, const std::string& expected, const char* label) {
++	if (actual != expected) {
++		std::fprintf(stderr, "FAIL %s: expected '%s', got '%s'\n", label, expected.c_str(),
++		             actual.c_str());
++		std::exit(1);
++	}
++}
++
++void ExpectFloatNear(float actual, float expected, float eps, const char* label) {
++	if (std::fabs(actual - expected) > eps) {
++		std::fprintf(stderr, "FAIL %s: expected %.3f, got %.3f\n", label,
++		             static_cast<double>(expected), static_cast<double>(actual));
++		std::exit(1);
++	}
++}
++
++void ExpectInt(int actual, int expected, const char* label) {
++	if (actual != expected) {
++		std::fprintf(stderr, "FAIL %s: expected %d, got %d\n", label, expected, actual);
++		std::exit(1);
++	}
++}
++
++void TestHistogram() {
++	ResolutionHistogram h;
++	ExpectStr(h.Format(1920, 1080, 3840, 2160), "1920x1080 -> 3840x2160", "empty uses fallback");
++
++	h.Record(3840, 2160, 3840, 2160);
++	h.Record(3840, 2160, 3840, 2160);
++	ExpectStr(h.Format(0, 0, 0, 0), "3840x2160 -> 3840x2160", "single bucket compact format");
++
++	h.Record(3328, 1872, 3840, 2160);
++	h.Record(3328, 1872, 3840, 2160);
++	h.Record(3328, 1872, 3840, 2160);
++	h.Record(2432, 1368, 3840, 2160);
++	ExpectStr(h.Format(0, 0, 0, 0),
++	          "3328x1872->3840x2160 (3), 3840x2160->3840x2160 (2), 2432x1368->3840x2160 (1)",
++	          "multi-bucket sorted descending");
++
++	h.Clear();
++	for (uint32_t i = 0; i < ResolutionHistogram::CAPACITY + 3; i++) {
++		h.Record(1000 + i * 64, 720, 3840, 2160);
++	}
++	const auto text = h.Format(0, 0, 0, 0);
++	if (text.find("+3 other") == std::string::npos) {
++		std::fprintf(stderr, "FAIL overflow bucket missing: '%s'\n", text.c_str());
++		std::exit(1);
++	}
++}
++
++void TestFrameTimeDelta() {
++	ExpectFloatNear(FrameTimeDeltaMs(0, 100'000'000LL, false), 16.7f, 1e-4f, "first frame default");
++	ExpectFloatNear(FrameTimeDeltaMs(100'000'000LL, 133'333'333LL, true), 16.7f, 1e-4f,
++	                "reset frame default");
++	ExpectFloatNear(FrameTimeDeltaMs(100'000'000LL, 133'333'333LL, false), 33.3333f, 1e-2f,
++	                "30 fps delta");
++	ExpectFloatNear(FrameTimeDeltaMs(100'000'000LL, 100'200'000LL, false), 1.0f, 1e-4f,
++	                "clamped low");
++	ExpectFloatNear(FrameTimeDeltaMs(100'000'000LL, 500'000'000LL, false), 100.0f, 1e-4f,
++	                "clamped high");
++	ExpectFloatNear(FrameTimeDeltaMs(200'000'000LL, 100'000'000LL, false), 16.7f, 1e-4f,
++	                "non-monotonic fallback");
++}
++
++void TestAutoDlaa() {
++	ExpectInt(EffectiveDlssQuality(0, false, 3840, 2160, 3840, 2160), 0, "auto-dlaa off keeps quality");
++	ExpectInt(EffectiveDlssQuality(0, true, 3840, 2160, 3840, 2160), 3, "auto-dlaa on promotes 1:1");
++	ExpectInt(EffectiveDlssQuality(1, true, 3328, 1872, 3840, 2160), 1,
++	          "auto-dlaa on keeps balanced for scaled frames");
++	ExpectInt(EffectiveDlssQuality(2, true, 0, 0, 0, 0), 2, "zero size does not promote");
++}
++
++} // namespace
++
++int main() {
++	TestHistogram();
++	TestFrameTimeDelta();
++	TestAutoDlaa();
++#if defined(_WIN32)
++	const auto k32 = QueryLoadedDllVersion(L"kernel32.dll");
++	if (k32.empty()) {
++		std::fprintf(stderr, "FAIL QueryLoadedDllVersion(kernel32.dll) returned empty\n");
++		return 1;
++	}
++#endif
++	std::printf("UpscalerStatsTests: all passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
