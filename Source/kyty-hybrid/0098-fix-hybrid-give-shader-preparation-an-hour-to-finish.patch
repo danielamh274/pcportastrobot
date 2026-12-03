@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(hybrid): give shader preparation an hour to finish, not
+ the 120 s renderer start-up limit
+
+The launcher's shader preparation (KYTY_PIPELINE_LIST_PREPARE=1) builds the
+whole pipeline list inside the renderer's initialisation, then saves the caches
+and ends the process, so the renderer never reports that it is up.
+start_graphics stopped waiting after 120 s and failed, which ended the process
+before the preparation saved the Vulkan driver cache. A full preparation of the
+shipped list takes 105-118 s on an RTX 5070 Ti with a fast CPU (2 of 7 runs
+were cut off at 99%), and longer on any slower PC: there it never saved, the
+launcher wrote no marker, and every start prepared again for nothing.
+
+With KYTY_PIPELINE_LIST_PREPARE set, start_graphics waits up to an hour (a hang
+guard; the launcher's preparation window can be cancelled at any time). The
+game's own start keeps the 120 s limit.
+---
+ src/hybrid/kytyGpuBridge.cpp | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 5d9aa65..3c70168 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -700,8 +700,14 @@ int ApiStartGraphics() {
+ 	g_renderer_thread = std::thread(RendererThread);
+ 	std::unique_lock lock(g_renderer_mutex);
+ 	const auto started = std::chrono::steady_clock::now();
+-	if (!g_renderer_ready.wait_for(lock, std::chrono::seconds(120), [] { return g_renderer_result == 0; })) {
+-		Log(2, "start_graphics: Kyty's renderer did not come up within 120 s");
++	// Shader preparation (KYTY_PIPELINE_LIST_PREPARE, the launcher's "Preparing shaders") builds the
++	// whole pipeline list while the renderer initialises, saves the caches and ends the process; the
++	// renderer never comes up. It takes about two minutes on a fast PC and longer on a slower one, so
++	// the 120 s start-up limit ended it before it saved the driver cache. It gets an hour instead.
++	const bool prepare = EnvironmentSize("KYTY_PIPELINE_LIST_PREPARE", 0) != 0;
++	const auto limit   = prepare ? std::chrono::seconds(3600) : std::chrono::seconds(120);
++	if (!g_renderer_ready.wait_for(lock, limit, [] { return g_renderer_result == 0; })) {
++		Log(2, "start_graphics: Kyty's renderer did not come up within %lld s", static_cast<long long>(limit.count()));
+ 		return KYTY_GPU_E_STATE;
+ 	}
+ 	if (g_host.deliver_event != nullptr && !StartProxy()) {
+-- 
+2.56.1.windows.2
+
