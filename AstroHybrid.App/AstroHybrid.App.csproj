@@ -112,12 +112,14 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="Models\AppSettings.cs" />
+	<Compile Include="Models\CheatCatalog.cs" />
     <Compile Include="Models\WindowSizeOptions.cs" />
     <Compile Include="Models\GameInfo.cs" />
     <Compile Include="Models\HardwareInfo.cs" />
     <Compile Include="Models\InstallationState.cs" />
     <Compile Include="Models\UpdateInfo.cs" />
     <Compile Include="Services\SettingsManager.cs" />
+	<Compile Include="Services\KeyBindings.cs" />
     <Compile Include="Services\RenderResolutionPatcher.cs" />
     <Compile Include="Services\GameValidator.cs" />
     <Compile Include="Services\GameSource.cs" />
@@ -131,6 +133,9 @@
     <Compile Include="Services\InstallationManager.cs" />
     <Compile Include="Services\ShaderPrep.cs" />
     <Compile Include="Services\Patch0107.cs" />
+	<Compile Include="Services\ControllerPrompts.cs" />
+	<Compile Include="Services\KeyboardPrompts.cs" />
+	<Compile Include="Services\Bc7.cs" />
     <Compile Include="Views\ShaderPrepWindow.cs" />
     <Compile Include="Services\LauncherService.cs" />
     <Compile Include="Services\UpdateService.cs" />

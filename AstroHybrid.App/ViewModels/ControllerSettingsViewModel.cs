@@ -36,7 +36,7 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-<<<<<<< HEAD
+
         public string[] PromptLabels => new[] { ControllerPrompts.PlayStationLabel, ControllerPrompts.XboxLabel };
 
         public int PromptIndex
@@ -51,7 +51,9 @@ namespace AstroHybrid.App.ViewModels
                     OnPropertyChanged();
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
-=======
+            }
+        }
+
         public bool IsKeyboardMode => ControllerIndex == KeyBindings.KeyboardControllerIndex;
 
         private ObservableCollection<KeyBindingRow>? _keyRows;
@@ -59,8 +61,6 @@ namespace AstroHybrid.App.ViewModels
         public ObservableCollection<KeyBindingRow> KeyRows => _keyRows ??= new ObservableCollection<KeyBindingRow>(
             KeyBindings.Actions.Select(action => new KeyBindingRow(action)));
 
-        // Sets one key slot (0 main, 1 second) of an action; null clears it. A key drives one action, so it
-        // leaves any other slot that had it.
         public void AssignKey(KeyBindingRow row, int slot, string? key)
         {
             var bindings = KeyBindings.Effective(_mainViewModel.Settings);
@@ -74,6 +74,7 @@ namespace AstroHybrid.App.ViewModels
                     }
                 }
             }
+
             bindings[row.Control][slot] = key;
             _mainViewModel.Settings.KeyBindings = bindings;
             RefreshKeyRows();
@@ -103,9 +104,9 @@ namespace AstroHybrid.App.ViewModels
                 _mainViewModel.Settings.MouseSensitivity = clamped;
                 OnPropertyChanged();
                 _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
->>>>>>> refs/remotes/upstream/pr/423
             }
         }
+
 
         public string[] RumbleLabels => new[] { "Off", "Almost off (5%)", "Minimal (10%)", "Very light (20%)", "Light (40%)", "Medium (70%, recommended)", "Full (100%)", "Strong (150%)", "Custom..." };
 

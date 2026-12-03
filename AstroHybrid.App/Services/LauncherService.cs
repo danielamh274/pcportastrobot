@@ -16,6 +16,64 @@ namespace AstroHybrid.App.Services
     {
         private readonly string _rootDirectory;
         private readonly SettingsManager _settingsManager;
+		
+		private void ApplyControllerPrompts(AppSettings settings)
+		{
+			var archivePath = Path.Combine(_rootDirectory, "Build", "RunHybrid", "app0.zar");
+			ZArchiveReader? archive = null;
+
+			try
+			{
+				Func<string, byte[]?>? reader = null;
+
+				if (File.Exists(archivePath))
+				{
+					reader = guest =>
+					{
+						archive ??= ZArchiveReader.Open(archivePath);
+						return archive.Entries.TryGetValue(guest, out var entry)
+							? archive.ReadEntry(entry, CancellationToken.None)
+							: null;
+					};
+				}
+
+				ControllerPrompts.Sync(
+					_rootDirectory,
+					settings.ControllerPrompts,
+					reader,
+					new[] { settings.GameDumpPath },
+					AppendDebugLog);
+			}
+			catch (Exception ex)
+			{
+				AppendDebugLog($"controller prompts skipped: {ex.Message}");
+			}
+			finally
+			{
+				archive?.Dispose();
+			}
+		}
+		
+		internal static void AddDisplayEnvironment(
+			Dictionary<string, string> env,
+			AppSettings settings)
+		{
+			if (settings.Size >= 0 &&
+				settings.Size < AppSettings.ResolutionPresets.Length)
+			{
+				settings.ResolutionSize(out int width, out int height);
+
+				env["KYTY_GPU_WIDTH"] = width.ToString();
+				env["KYTY_GPU_HEIGHT"] = height.ToString();
+			}
+
+			settings.WindowSizeRequest(out int windowWidth, out int windowHeight);
+
+			env[WindowSizeOptions.WidthVariable] = windowWidth.ToString();
+			env[WindowSizeOptions.HeightVariable] = windowHeight.ToString();
+
+			env["KYTY_GPU_FULLSCREEN"] = settings.Fullscreen ? "1" : "0";
+		}
 
         public LauncherService(string rootDirectory)
         {
