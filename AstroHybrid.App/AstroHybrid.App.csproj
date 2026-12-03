@@ -93,6 +93,10 @@
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
     </Page>
+    <Page Include="Views\CheatsSettingsView.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
     <Page Include="Views\AdvancedSettingsView.xaml">
       <Generator>MSBuild:Compile</Generator>
       <SubType>Designer</SubType>
@@ -108,6 +112,7 @@
       <SubType>Code</SubType>
     </Compile>
     <Compile Include="Models\AppSettings.cs" />
+    <Compile Include="Models\CheatCatalog.cs" />
     <Compile Include="Models\GameInfo.cs" />
     <Compile Include="Models\HardwareInfo.cs" />
     <Compile Include="Models\InstallationState.cs" />
@@ -143,6 +148,7 @@
     <Compile Include="ViewModels\HomeViewModel.cs" />
     <Compile Include="ViewModels\GraphicsSettingsViewModel.cs" />
     <Compile Include="ViewModels\ControllerSettingsViewModel.cs" />
+    <Compile Include="ViewModels\CheatsSettingsViewModel.cs" />
     <Compile Include="ViewModels\AdvancedSettingsViewModel.cs" />
     <Compile Include="ViewModels\InstallationViewModel.cs" />
     <Compile Include="Views\SetupWizard.xaml.cs">
@@ -159,6 +165,9 @@
     </Compile>
     <Compile Include="Views\ControllerSettingsView.xaml.cs">
       <DependentUpon>ControllerSettingsView.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="Views\CheatsSettingsView.xaml.cs">
+      <DependentUpon>CheatsSettingsView.xaml</DependentUpon>
     </Compile>
     <Compile Include="Views\AdvancedSettingsView.xaml.cs">
       <DependentUpon>AdvancedSettingsView.xaml</DependentUpon>

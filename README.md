@@ -69,6 +69,7 @@ Command line: `AstroHybrid.exe --setup "<dump folder, .zar, .pkg or image>"` run
 - **Standalone ZArchive, PS5 Package & Mods Support:** Supports standard dump folders, `app0.zar` within them, and standalone `.zar` files with quick required-entry validation, plus a dedicated `mods` folder.
 - **PS5 fake packages and images (`.pkg`, `.ffpfsc`, `.ffpfs`, `.ffpkg`, `.exfat`; Windows):** The game streams its files straight from the file. Only the startup files are extracted, and the file is never unpacked or copied ([Docs/PKG.md](Docs/PKG.md)).
 - **Built-in Performance Overlay:** Shows both on-screen FPS and native game FPS (`F2`), plus `F11` / `Alt+Enter` fullscreen toggle.
+- **Optional Gameplay Cheats:** Invincibility, Infinite Glide, Jump Height, Movement Speed and Coin Multiplier, configured on the launcher's **Cheats** tab and changed in game with **F10**. All Off by default; see [Docs/CHEATS.md](Docs/CHEATS.md).
 - **Laptop / Hybrid GPU Support:** Automatically detects discrete GPUs on Optimus / dual-GPU laptops and lets you pick your Vulkan adapter in Graphics settings.
 - **Full Controller Support:**
   - **DualSense:** HD haptics, controller speaker, adaptive triggers (adjustable strength), light bar, and gyro/accelerometer motion.

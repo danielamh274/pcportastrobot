@@ -1,0 +1,86 @@
+<UserControl x:Class="AstroHybrid.App.Views.CheatsSettingsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:local="clr-namespace:AstroHybrid.App.Views"
+             mc:Ignorable="d"
+             d:DesignHeight="600" d:DesignWidth="800">
+
+    <UserControl.Resources>
+        <local:InverseBooleanToVisibilityConverter x:Key="InverseBooleanToVisibilityConverter"/>
+    </UserControl.Resources>
+
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="0,0,0,20">
+            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
+                <StackPanel>
+                    <TextBlock Text="Cheats" Style="{StaticResource SectionHeaderStyle}"/>
+                    <TextBlock Style="{StaticResource BodyTextStyle}" TextWrapping="Wrap" Margin="0,10,0,0">
+                        Optional gameplay modifiers for offline and local play. All cheats start Off.
+                    </TextBlock>
+                    <Border CornerRadius="8" Padding="12,10" Margin="0,14,0,0"
+                            Background="#141F6FFF" BorderBrush="#331F6FFF" BorderThickness="1">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="F10" FontWeight="SemiBold"
+                                       Foreground="{StaticResource AccentBrush}"
+                                       VerticalAlignment="Top" Margin="0,0,10,0"/>
+                            <TextBlock Grid.Column="1" Style="{StaticResource BodyTextStyle}" TextWrapping="Wrap"
+                                       Text="Press F10 in-game to change cheats during gameplay. The menu applies changes immediately and only for this session; the next launch uses the values saved here."/>
+                        </Grid>
+                    </Border>
+                    <TextBlock Text="{Binding GameBuild, StringFormat='Build: {0}'}"
+                               Style="{StaticResource MutedTextStyle}" Margin="0,10,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+            </Border>
+
+            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
+                <StackPanel>
+                    <ItemsControl ItemsSource="{Binding Rows}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="0,0,0,16">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,20,0">
+                                        <TextBlock Text="{Binding Label}" Style="{StaticResource BodyTextStyle}"
+                                                   FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                        <TextBlock Text="{Binding Help}" Style="{StaticResource MutedTextStyle}"
+                                                   TextWrapping="Wrap" Margin="0,3,0,0"/>
+                                        <TextBlock Text="{Binding Status}" Foreground="{StaticResource WarningBrush}"
+                                                   FontSize="11.5" TextWrapping="Wrap" Margin="0,3,0,0"
+                                                   Visibility="{Binding IsAvailable, Converter={StaticResource InverseBooleanToVisibilityConverter}}"/>
+                                    </StackPanel>
+
+                                    <ComboBox Grid.Row="0" Grid.Column="1"
+                                              ItemsSource="{Binding Labels}"
+                                              SelectedIndex="{Binding SelectedIndex, Mode=TwoWay}"
+                                              IsEnabled="{Binding IsAvailable}"
+                                              Style="{StaticResource ModernComboBoxStyle}"
+                                              MinWidth="120" MaxWidth="180" VerticalAlignment="Top"/>
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <Separator Margin="0,4,0,12" Background="{StaticResource BorderBrush}"/>
+                    <Button Content="Reset All Cheats" Command="{Binding ResetAllCommand}"
+                            Style="{StaticResource SecondaryButtonStyle}" HorizontalAlignment="Left"/>
+                    <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,10,0,0" TextWrapping="Wrap"
+                               Text="Invincibility does not replace scripted deaths, falls or manual level restarts. Coin Multiplier only affects coins gained from legitimate pickups."/>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

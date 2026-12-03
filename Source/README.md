@@ -17,6 +17,11 @@ rerunning game setup with an older download. See [the ZAR guide](../Docs/ZAR.md)
 
 The game executable (`AstroBot*.exe`) is not in the download: the setup converts each player's own dump.
 
+The 64-patch count and tree hash below describe the shipped 1.2.33 download. The current
+development series in `Source/kyty-hybrid` has 98 patches (including the optional cheats and
+F10 menu), applied to the same tag as described below. The older hybrid commits that
+are not part of that series are not a supported build base.
+
 ## Kyty GPU runtime (`kyty_gpu.dll`)
 
 Base: https://github.com/Jetsku/KytyPS5, tag `u59-windows-20261024-int21`.

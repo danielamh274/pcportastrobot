@@ -149,6 +149,45 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("language")]
         public int Language { get; set; } = -1;
 
+        // Gameplay cheats. Missing keys in an older settings file read as Off.
+        [JsonPropertyName("cheatJumpHeight")]
+        public int CheatJumpHeight { get; set; } = 0;
+
+        [JsonPropertyName("cheatInfiniteGlide")]
+        public int CheatInfiniteGlide { get; set; } = 0;
+
+        [JsonPropertyName("cheatInfiniteHealth")]
+        public int CheatInfiniteHealth { get; set; } = 0;
+
+        [JsonPropertyName("cheatMovementSpeed")]
+        public int CheatMovementSpeed { get; set; } = 0;
+
+        [JsonPropertyName("cheatCoinMultiplier")]
+        public int CheatCoinMultiplier { get; set; } = 0;
+
+        public int GetCheat(CheatId id) => id switch
+        {
+            CheatId.JumpHeight => CheatJumpHeight,
+            CheatId.InfiniteGlide => CheatInfiniteGlide,
+            CheatId.InfiniteHealth => CheatInfiniteHealth,
+            CheatId.MovementSpeed => CheatMovementSpeed,
+            CheatId.CoinMultiplier => CheatCoinMultiplier,
+            _ => throw new ArgumentOutOfRangeException(nameof(id))
+        };
+
+        public void SetCheat(CheatId id, int value)
+        {
+            switch (id)
+            {
+                case CheatId.JumpHeight: CheatJumpHeight = value; break;
+                case CheatId.InfiniteGlide: CheatInfiniteGlide = value; break;
+                case CheatId.InfiniteHealth: CheatInfiniteHealth = value; break;
+                case CheatId.MovementSpeed: CheatMovementSpeed = value; break;
+                case CheatId.CoinMultiplier: CheatCoinMultiplier = value; break;
+                default: throw new ArgumentOutOfRangeException(nameof(id));
+            }
+        }
+
         // VSync (Vulkan FIFO presentation) instead of immediate presentation: no tearing.
         [JsonPropertyName("vsync")]
         public bool VSync { get; set; } = true;
@@ -266,6 +305,11 @@ namespace AstroHybrid.App.Models
             if (FrameGenMode < 0 || FrameGenMode > 4) FrameGenMode = 0;
             if (FrameGenTarget < 0 || FrameGenTarget > 6) FrameGenTarget = 2;
             if (DlssQuality < 0 || DlssQuality > 3) DlssQuality = 0;
+            CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
+            CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);
+            CheatInfiniteHealth = CheatCatalog.Sanitize(CheatId.InfiniteHealth, CheatInfiniteHealth);
+            CheatMovementSpeed = CheatCatalog.Sanitize(CheatId.MovementSpeed, CheatMovementSpeed);
+            CheatCoinMultiplier = CheatCatalog.Sanitize(CheatId.CoinMultiplier, CheatCoinMultiplier);
             if (Controller < 0 || Controller > 4) Controller = 0;
             if (ControllerPrompts < 0 || ControllerPrompts > 1) ControllerPrompts = 0;
             DualSenseSpeakerVolume = Math.Max(0, Math.Min(100, DualSenseSpeakerVolume));

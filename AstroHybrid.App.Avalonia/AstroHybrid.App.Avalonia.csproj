@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <AvaloniaResource Include="Assets/**" />
+    <Compile Include="..\AstroHybrid.App\Models\CheatCatalog.cs" Link="Models\CheatCatalog.cs" />
   </ItemGroup>
 
   <!-- Shared controller-prompt patcher and its generated BC7 block data. -->

@@ -1,0 +1,2956 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Tue, 1 Dec 2026 00:00:00 -0300
+Subject: [PATCH] feat(hybrid): optional gameplay cheats and an F10 menu
+
+Add the cheat runtime and the F10 menu to the hybrid renderer. The runtime reads the
+Hero and Hover parameter blocks and the coin counter of PPSA21567
+01.019.000, gates every value on the verified build mask, applies changes on the game
+thread, and never patches executable code. It is unavailable on builds it cannot verify. The menu uses the existing ImGui context and
+Vulkan backend; F10 opens it even when the FPS overlay is off.
+
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab8..226b804c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -328,6 +328,8 @@ file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
+ 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/*.h"
+ 	"${KYTY_SOURCE_DIR}/graphics/presentation/*.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/presentation/*.h"
++	"${KYTY_SOURCE_DIR}/hybrid/cheats/*.cpp"
++	"${KYTY_SOURCE_DIR}/hybrid/cheats/*.h"
+ 	"${KYTY_SOURCE_DIR}/graphics/presentation/window/*.cpp"
+ 	"${KYTY_SOURCE_DIR}/graphics/presentation/window/*.h"
+ 	"${KYTY_SOURCE_DIR}/kernel/*.cpp"
+diff --git a/src/graphics/presentation/systemOverlay.cpp b/src/graphics/presentation/systemOverlay.cpp
+index 4f167529..56537333 100644
+--- a/src/graphics/presentation/systemOverlay.cpp
++++ b/src/graphics/presentation/systemOverlay.cpp
+@@ -10,6 +10,8 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/presentation/ddsImage.h"
+ #include "graphics/presentation/performanceOverlay.h"
++#include "hybrid/cheats/astroCheatMenu.h"
++#include "hybrid/cheats/astroCheatRuntime.h"
+ #include "graphics/presentation/window/hostInput.h"
+ #include "imgui.h"
+ #include "imgui_impl_vulkan.h"
+@@ -718,10 +720,12 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
+ 	const bool trophy_active = g_trophy_notification_active.load(std::memory_order_acquire);
+ 	const bool splash        = g_splash_active.load(std::memory_order_acquire);
+ 	const auto cursor        = GetHostInputTouchPadVisualState();
++	const bool cheat_menu    = astro::cheats::menu::Captures();
+ 	return {core.active || dialog.active || system.active || trophy_active || splash ||
+-	            (cursor.enabled && cursor.cursor_visible),
++	            cheat_menu || (cursor.enabled && cursor.cursor_visible),
+ 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
+-	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
++	            (splash ? 2u : 0u) + (cheat_menu ? 8u : 0u) +
++	            static_cast<decltype(core.revision)>(cursor.revision) +
+ 	            PerformanceOverlayRevision()};
+ }
+ 
+@@ -1803,12 +1807,14 @@ struct SystemOverlay::Impl {
+ 	}
+ 
+ 	bool PrepareFrame(vk::Extent2D frame_extent, vk::Format format, uint32_t image_count) {
++		astro::cheats::runtime::Initialize();
+ 		OverlaySnapshot snapshot;
+ 		const bool      has_overlay = GetOverlaySnapshot(&snapshot);
+ 		const auto now = Clock::now();
+ 		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
+ 		    !g_splash_active.load(std::memory_order_acquire) &&
+-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled()) {
++		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
++		    !astro::cheats::menu::Captures()) {
+ 			return false;
+ 		}
+ 		const auto prepared_session = snapshot.session;
+@@ -1827,6 +1833,7 @@ struct SystemOverlay::Impl {
+ 			io.ClearInputMouse();
+ 		}
+ 		DrainInput(snapshot.session);
++		astro::cheats::menu::DrainInput();
+ 
+ 		auto& io       = ImGui::GetIO();
+ 		io.DisplaySize = {static_cast<float>(frame_extent.width),
+@@ -1840,6 +1847,7 @@ struct SystemOverlay::Impl {
+ 		ImGui::NewFrame();
+ 		DrawSplash(frame_extent);
+ 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
++		astro::cheats::menu::Draw(performance_bottom);
+ 		GetOverlaySnapshot(&snapshot);
+ 		if (has_overlay && snapshot.session == prepared_session) {
+ 			if (snapshot.session.kind == OverlayKind::Dialog) {
+diff --git a/src/graphics/presentation/window/hostInput.cpp b/src/graphics/presentation/window/hostInput.cpp
+index 80d64eea..f5138210 100644
+--- a/src/graphics/presentation/window/hostInput.cpp
++++ b/src/graphics/presentation/window/hostInput.cpp
+@@ -1055,8 +1055,35 @@ void HostInputToggleMouseToJoystick() {
+ 	LOGF("Mouse to right stick: enabled (F7 to release)\n");
+ }
+ 
++// The cheat menu draws its own cursor and needs plain mouse positions: the mouse-to-stick mode and the OS cursor step aside while it captures input.
++static bool g_menu_capture          = false;
++static bool g_menu_restore_relative = false;
++
++void HostInputSetMenuCapture(bool capture) {
++	if (capture == g_menu_capture) {
++		return;
++	}
++	g_menu_capture = capture;
++	if (capture) {
++		g_menu_restore_relative = g_mouse.enabled;
++		if (g_mouse.enabled) {
++			SetRelativeMouseMode(false);
++			CenterMouseStick();
++		}
++		SDL_HideCursor();
++		return;
++	}
++	g_mouse.next_poll = 0;
++	if (g_menu_restore_relative && g_mouse.enabled) {
++		SetRelativeMouseMode(true);
++	} else if (!g_mouse.enabled && !TouchPadModeActive() && !Config::HideCursorEnabled() && !SDL_ShowCursor()) {
++		LOGF("Failed to restore mouse cursor after the cheat menu: %s\n", SDL_GetError());
++	}
++	g_menu_restore_relative = false;
++}
++
+ static void FinishHostEvent(SDL_Event* event, bool has_event) {
+-	if (Config::HideCursorEnabled() && !TouchPadModeActive()) {
++	if (Config::HideCursorEnabled() && !TouchPadModeActive() && !g_menu_capture) {
+ 		const auto now_ms = SDL_GetTicks();
+ 		if (has_event && !g_mouse.enabled && IsCursorActivity(*event) &&
+ 		    SDL_GetWindowFromEvent(event) == g_mouse_window) {
+@@ -1080,7 +1107,7 @@ static void FinishHostEvent(SDL_Event* event, bool has_event) {
+ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
+ 	// -1 waits without a deadline (until max_wait_ms below).
+ 	int timeout = g_input_pulse.Poll(SDL_GetTicks(), ApplyHostKey);
+-	if (!g_mouse.enabled || SDL_GetKeyboardFocus() != g_mouse_window) {
++	if (!g_mouse.enabled || g_menu_capture || SDL_GetKeyboardFocus() != g_mouse_window) {
+ 		g_mouse.next_poll = 0;
+ 		CenterMouseStick();
+ 	} else {
+diff --git a/src/graphics/presentation/window/hostInput.h b/src/graphics/presentation/window/hostInput.h
+index eae937e4..9ddc43d5 100644
+--- a/src/graphics/presentation/window/hostInput.h
++++ b/src/graphics/presentation/window/hostInput.h
+@@ -36,6 +36,7 @@ void               HostInputToggleGamepadTouchPad(int id);
+ void               HostInputDisconnectGamepadTouchPad(int id);
+ [[nodiscard]] HostInputTouchPadVisualState GetHostInputTouchPadVisualState();
+ void               HostInputToggleMouseToJoystick();
++void               HostInputSetMenuCapture(bool capture);
+ [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
+ [[nodiscard]] bool HostInputDrainEvent(SDL_Event* event);
+ 
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index 52631708..e9062717 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -1,4 +1,4 @@
+-﻿#include "graphics/presentation/window.h"
++#include "graphics/presentation/window.h"
+ 
+ #include "common/assert.h"
+ #include "common/common.h"
+@@ -20,11 +20,13 @@
+ #include "graphics/presentation/videoOut.h"
+ #include "graphics/presentation/window/hostInput.h"
+ #include "graphics/presentation/window/windowInternal.h"
++#include "hybrid/cheats/astroCheatMenu.h"
+ #include "kytyGitVersion.h"
+ #include "libs/controller.h"
+ #include "loader/systemContent.h"
+ 
+ #include <SDL3/SDL.h>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+@@ -394,6 +396,9 @@ void WindowContext::RefreshSizeFromWindow() {
+ 	}
+ }
+ 
++static void ReleaseGameKeysForMenu(double time_s);
++static void SyncMenuCapture(double time_s);
++
+ /// Dispatches a single SDL window event and keeps `minimized` up to date.
+ /// Sets `minimized = true` on HIDDEN/MINIMIZED or non-positive sizes;
+ /// clears it on RESTORED/MAXIMIZED, positive PIXEL_SIZE_CHANGED, SHOWN, or EXPOSED.
+@@ -476,6 +481,8 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
+ 			break;
+ 		case SDL_EVENT_WINDOW_FOCUS_LOST:
+ 			LOGF("Window %" PRIu32 " lost keyboard focus\n", window_event.windowID);
++			astro::cheats::menu::ForceClose("focus lost");
++			SyncMenuCapture(0.0);
+ 			break;
+ 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+ 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
+@@ -511,26 +518,108 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
+ 	}
+ }
+ 
++// Opening or closing the cheat menu changes who consumes keyboard events. Release every key
++// the game still believes is held so a key-up swallowed by the menu cannot leave Astro moving.
++static void ReleaseGameKeysForMenu(double time_s) {
++	const bool* state = SDL_GetKeyboardState(nullptr);
++	if (state == nullptr) return;
++	for (int scancode = 0; scancode < SDL_SCANCODE_COUNT; ++scancode) {
++		if (!state[scancode]) continue;
++		EventKeyboard key {};
++		key.down              = false;
++		key.up                = true;
++		key.pressed           = false;
++		key.released          = true;
++		key.repeat            = false;
++		key.scan_code         = scancode;
++		key.key_code          = SDL_GetKeyFromScancode(static_cast<SDL_Scancode>(scancode),
++		                                              SDL_KMOD_NONE, false);
++		key.timestamp_seconds = time_s;
++		GameEventKeyboard(key);
++	}
++}
++
++// The pad state the game last saw is gone after a menu: give it what the sticks and triggers
++// really hold, so a held stick does not stay at rest until it moves.
++static void ResyncGamepadAxes(double time_s) {
++	int            count = 0;
++	SDL_JoystickID* ids  = SDL_GetGamepads(&count);
++	if (ids == nullptr) {
++		return;
++	}
++	for (int i = 0; i < count; ++i) {
++		auto* pad = SDL_GetGamepadFromID(ids[i]);
++		if (pad == nullptr) {
++			continue;
++		}
++		for (const auto axis: {SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHTX,
++		                       SDL_GAMEPAD_AXIS_RIGHTY, SDL_GAMEPAD_AXIS_LEFT_TRIGGER,
++		                       SDL_GAMEPAD_AXIS_RIGHT_TRIGGER}) {
++			EventController c {};
++			c.id                = ids[i];
++			c.button            = SDL_GAMEPAD_BUTTON_INVALID;
++			c.axis_id           = axis;
++			c.axis_value        = SDL_GetGamepadAxis(pad, axis);
++			c.axis              = true;
++			c.timestamp_seconds = time_s;
++			GameEventController(c);
++		}
++	}
++	SDL_free(ids);
++}
++
++static void ZeroGamepadGyro() {
++	int            count = 0;
++	SDL_JoystickID* ids  = SDL_GetGamepads(&count);
++	if (ids == nullptr) {
++		return;
++	}
++	const float rest[3] = {0.0f, 0.0f, 0.0f};
++	for (int i = 0; i < count; ++i) {
++		Controller::SetSensor(ids[i], Controller::Sensor::Gyro, rest, SDL_GetTicksNS() / 1000u);
++	}
++	SDL_free(ids);
++}
++
++// While the cheat menu captures input the game sees nothing from the keyboard, mouse and pads, and
++// the mouse-to-stick poll is off. Runs on the window thread, before and after every event.
++static void SyncMenuCapture(double time_s) {
++	static bool applied = false;
++	const bool  captures = astro::cheats::menu::Captures();
++	if (captures == applied) {
++		return;
++	}
++	applied = captures;
++	HostInputSetMenuCapture(captures);
++	ReleaseGameKeysForMenu(time_s);
++	Controller::ResetInputState();
++	if (captures) {
++		ZeroGamepadGyro();
++	} else {
++		ResyncGamepadAxes(time_s);
++	}
++}
+ void WindowContext::ProcessEvent(double time_s) {
+ 	auto& game  = loop;
+ 	auto* event = &game.event;
+ 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
+ 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
++		const bool game_key = pressed && !astro::cheats::menu::Captures();
+ 		switch (event->key.key) {
+ 			case SDLK_F6:
+-				if (pressed) {
++				if (game_key) {
+ 					const bool on = VideoOut::ToggleFixedPhysicsStep();
+ 					Log::WriteToConsoleAndLog(on ? "Game speed: 60Hz fixed physics step ON (F6 to restore real-time)\n"
+ 					                             : "Game speed: real-time step restored\n");
+ 				}
+ 				return;
+ 			case SDLK_F7:
+-				if (pressed) {
++				if (game_key) {
+ 					HostInputToggleMouseToJoystick();
+ 				}
+ 				return;
+ 			case SDLK_F8:
+-				if (pressed) {
++				if (game_key) {
+ 					Controller::CycleKeyboardPlayer();
+ 				}
+ 				return;
+@@ -557,6 +646,11 @@ void WindowContext::ProcessEvent(double time_s) {
+ 			default: break;
+ 		}
+ 	}
++	const bool menu_handled = astro::cheats::menu::ProcessEvent(*event);
++	SyncMenuCapture(time_s);
++	if (menu_handled) {
++		return;
++	}
+ 	if (ProcessSystemOverlayInput(*event)) {
+ 		return;
+ 	}
+@@ -815,6 +909,7 @@ void WindowContext::Run() {
+ 	auto               title_frames      = loop.presented_frames.load(std::memory_order_relaxed);
+ 
+ 	while (!loop.need_exit) {
++		SyncMenuCapture(timer.GetTimeS());
+ 		if (loop.paused.load(std::memory_order_acquire)) {
+ 			if (!timer.IsPaused()) {
+ 				timer.Pause();
+diff --git a/src/hybrid/cheats/astroCheatMenu.cpp b/src/hybrid/cheats/astroCheatMenu.cpp
+new file mode 100644
+index 00000000..1690f288
+--- /dev/null
++++ b/src/hybrid/cheats/astroCheatMenu.cpp
+@@ -0,0 +1,529 @@
++#include "hybrid/cheats/astroCheatMenu.h"
++
++#include "hybrid/cheats/astro_cheat_menu_logic.h"
++#include "hybrid/cheats/astroCheatRuntime.h"
++#include "imgui.h"
++#include "libs/controller.h"
++
++#include <SDL3/SDL.h>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <mutex>
++#include <string_view>
++#include <vector>
++
++namespace astro::cheats::menu {
++namespace {
++
++struct RawEvent {
++    enum class Kind : uint8_t { Key, PadButton, PadAxis, MouseMove, MouseButton, MouseWheel };
++    Kind kind = Kind::Key;
++    bool down = false;
++    int code = 0;
++    uint32_t pad = 0;
++    float x = 0.0f;
++    float y = 0.0f;
++    int window_width = 0;
++    int window_height = 0;
++};
++
++constexpr size_t kMaxQueuedEvents = 256;
++constexpr float kAxisMax = 32767.0f;
++
++std::mutex g_mutex;
++Lifecycle g_life;
++HeldInputs g_held;
++std::vector<RawEvent> g_events;
++uint64_t g_generation = 0;
++std::atomic<uint8_t> g_state{static_cast<uint8_t>(MenuState::Closed)};
++
++NavInput g_nav;
++MenuList g_list;
++uint64_t g_seen_generation = 0;
++float g_stick_x = 0.0f;
++float g_stick_y = 0.0f;
++bool g_cursor_drawn = false;
++constexpr int kNoPadSeen = -9999;
++int g_prompt_pad_id = kNoPadSeen;
++bool g_prompt_ps_symbols = false;
++std::array<char, kPromptLineSize> g_prompt_line{};
++
++PromptStyle PadStyleForId(int id) {
++    if (id == -1 || id == Libs::Controller::HOST_INPUT_CONTROLLER_ID) return PromptStyle::Keyboard;
++    switch (SDL_GetGamepadTypeForID(static_cast<SDL_JoystickID>(id))) {
++    case SDL_GAMEPAD_TYPE_PS3:
++    case SDL_GAMEPAD_TYPE_PS4:
++    case SDL_GAMEPAD_TYPE_PS5: return PromptStyle::PlayStation;
++    case SDL_GAMEPAD_TYPE_XBOX360:
++    case SDL_GAMEPAD_TYPE_XBOXONE: return PromptStyle::Xbox;
++    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
++    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
++    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
++    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return PromptStyle::Switch;
++    default: return PromptStyle::Generic;
++    }
++}
++
++FaceLabel FaceOf(SDL_GamepadButtonLabel label) {
++    switch (label) {
++    case SDL_GAMEPAD_BUTTON_LABEL_A: return FaceLabel::A;
++    case SDL_GAMEPAD_BUTTON_LABEL_B: return FaceLabel::B;
++    case SDL_GAMEPAD_BUTTON_LABEL_X: return FaceLabel::X;
++    case SDL_GAMEPAD_BUTTON_LABEL_Y: return FaceLabel::Y;
++    case SDL_GAMEPAD_BUTTON_LABEL_CROSS: return FaceLabel::Cross;
++    case SDL_GAMEPAD_BUTTON_LABEL_CIRCLE: return FaceLabel::Circle;
++    default: return FaceLabel::Unknown;
++    }
++}
++
++// The labels follow the pad's own mapping (its face style), not only its family.
++PromptButtons DeviceButtons(int id) {
++    SDL_Gamepad* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(id));
++    if (pad == nullptr) return {};
++    return {FaceOf(SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_SOUTH)),
++            FaceOf(SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST))};
++}
++
++// SDL takes the joystick lock, which a Switch pad can hold for a long time; it is only asked again
++// when the active pad changes.
++const char* PromptLine(bool ps_symbols) {
++    const int active_id = Libs::Controller::GetActiveControllerId();
++    if (active_id == g_prompt_pad_id && ps_symbols == g_prompt_ps_symbols) return g_prompt_line.data();
++    g_prompt_pad_id = active_id;
++    g_prompt_ps_symbols = ps_symbols;
++    const char* prefer = std::getenv("ASTROHYBRID_PAD_PREFER");
++    const PromptStyle pad = PadStyleForId(active_id);
++    const PromptButtons device = IsPadStyle(pad) ? DeviceButtons(active_id) : PromptButtons{};
++    const PromptButtons buttons =
++        ResolvePromptButtons(pad, device, prefer != nullptr ? ParsePreferredStyle(prefer) : PromptStyle::Auto);
++    g_prompt_line = PromptActionLine(buttons, ps_symbols);
++    return g_prompt_line.data();
++}
++
++double Now() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++void PublishState() {
++    g_state.store(static_cast<uint8_t>(g_life.state()), std::memory_order_release);
++}
++
++Uint32 WakeEventType() {
++    static const Uint32 type = SDL_RegisterEvents(1);
++    return type;
++}
++
++// The window loop sleeps until the next event; this makes it notice a capture change now.
++void WakeWindowLoop() {
++    const Uint32 type = WakeEventType();
++    if (type == static_cast<Uint32>(-1)) return;
++    SDL_Event wake{};
++    wake.type = type;
++    SDL_PushEvent(&wake);
++}
++
++bool KeyInput(SDL_Keycode key, Input* out) {
++    switch (key) {
++    case SDLK_UP: *out = Input::Up; return true;
++    case SDLK_DOWN: *out = Input::Down; return true;
++    case SDLK_LEFT: *out = Input::Left; return true;
++    case SDLK_RIGHT: *out = Input::Right; return true;
++    case SDLK_RETURN:
++    case SDLK_KP_ENTER:
++    case SDLK_SPACE: *out = Input::Confirm; return true;
++    case SDLK_ESCAPE: *out = Input::Close; return true;
++    default: return false;
++    }
++}
++
++bool PadInput(int button, Input* out) {
++    switch (button) {
++    case SDL_GAMEPAD_BUTTON_DPAD_UP: *out = Input::Up; return true;
++    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: *out = Input::Down; return true;
++    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: *out = Input::Left; return true;
++    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: *out = Input::Right; return true;
++    case SDL_GAMEPAD_BUTTON_SOUTH: *out = Input::Confirm; return true;
++    case SDL_GAMEPAD_BUTTON_EAST: *out = Input::Close; return true;
++    default: return false;
++    }
++}
++
++void Queue(const RawEvent& event) {
++    std::lock_guard lock(g_mutex);
++    if (g_events.size() < kMaxQueuedEvents) g_events.push_back(event);
++}
++
++RawEvent WithWindow(RawEvent event, const SDL_Event& source) {
++    if (SDL_Window* window = SDL_GetWindowFromEvent(&source); window != nullptr) {
++        SDL_GetWindowSize(window, &event.window_width, &event.window_height);
++    }
++    return event;
++}
++
++void RequestCloseLocked(const char* reason) {
++    if (!g_life.RequestClose()) return;
++    PublishState();
++}
++
++void ToggleFromKey() {
++    std::lock_guard lock(g_mutex);
++    if (g_life.state() == MenuState::Closed) {
++        g_life.Open();
++        g_held.Clear();
++        g_events.clear();
++        ++g_generation;
++        PublishState();
++    } else {
++        RequestCloseLocked("F10");
++    }
++}
++
++ImVec2 ToDisplay(const RawEvent& event, const ImGuiIO& io) {
++    if (event.window_width <= 0 || event.window_height <= 0 || io.DisplaySize.x <= 0.0f ||
++        io.DisplaySize.y <= 0.0f) {
++        return {event.x, event.y};
++    }
++    return {event.x * io.DisplaySize.x / static_cast<float>(event.window_width),
++            event.y * io.DisplaySize.y / static_cast<float>(event.window_height)};
++}
++
++void Apply(const RawEvent& event, ImGuiIO& io, double now) {
++    switch (event.kind) {
++    case RawEvent::Kind::Key: {
++        Input input;
++        if (KeyInput(static_cast<SDL_Keycode>(event.code), &input)) {
++            if (event.down) g_nav.Press(input, false, now);
++            else g_nav.Release(input, false);
++        }
++        break;
++    }
++    case RawEvent::Kind::PadButton: {
++        Input input;
++        if (PadInput(event.code, &input)) {
++            if (event.down) g_nav.Press(input, false, now);
++            else g_nav.Release(input, false);
++        }
++        break;
++    }
++    case RawEvent::Kind::PadAxis:
++        if (event.code == SDL_GAMEPAD_AXIS_LEFTX) g_stick_x = event.x;
++        if (event.code == SDL_GAMEPAD_AXIS_LEFTY) g_stick_y = event.x;
++        g_nav.Stick(g_stick_x, g_stick_y, now);
++        break;
++    case RawEvent::Kind::MouseMove: {
++        const ImVec2 position = ToDisplay(event, io);
++        io.AddMousePosEvent(position.x, position.y);
++        break;
++    }
++    case RawEvent::Kind::MouseButton: {
++        const ImVec2 position = ToDisplay(event, io);
++        io.AddMousePosEvent(position.x, position.y);
++        int button = -1;
++        if (event.code == SDL_BUTTON_LEFT) button = 0;
++        if (event.code == SDL_BUTTON_RIGHT) button = 1;
++        if (event.code == SDL_BUTTON_MIDDLE) button = 2;
++        if (button >= 0) io.AddMouseButtonEvent(button, event.down);
++        break;
++    }
++    case RawEvent::Kind::MouseWheel:
++        io.AddMouseWheelEvent(event.x, event.y);
++        break;
++    }
++}
++
++void Run(Command command, uint32_t supported) {
++    const bool valid_row = g_list.selected >= 0 && g_list.selected < static_cast<int>(kRowCount);
++    switch (command) {
++    case Command::Up: g_list.Step(-1, supported); break;
++    case Command::Down: g_list.Step(1, supported); break;
++    case Command::Left:
++        if (valid_row) {
++            const Cheat cheat = CheatAtRow(static_cast<size_t>(g_list.selected));
++            if (runtime::Usable(cheat)) runtime::Change(cheat, -1);
++        }
++        break;
++    case Command::Right:
++        if (valid_row) {
++            const Cheat cheat = CheatAtRow(static_cast<size_t>(g_list.selected));
++            if (runtime::Usable(cheat)) runtime::Change(cheat, 1);
++        }
++        break;
++    case Command::Confirm:
++        if (valid_row) {
++            const Cheat cheat = CheatAtRow(static_cast<size_t>(g_list.selected));
++            if (runtime::Usable(cheat)) runtime::Change(cheat, 0);
++        }
++        break;
++    case Command::Close: {
++        std::lock_guard lock(g_mutex);
++        RequestCloseLocked("controller-or-escape");
++        break;
++    }
++    case Command::None: break;
++    }
++}
++
++// Returns true when the row was clicked.
++bool DrawRow(size_t row, bool selected, bool usable, float scale, const ImVec4& accent, const ImVec4& dim,
++             bool* hovered) {
++    const Cheat cheat = CheatAtRow(row);
++    const float height = ImGui::GetFrameHeight() + 4.0f * scale;
++    ImGui::PushID(static_cast<int>(row));
++    const bool pressed = ImGui::Selectable("##row", false, usable ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled,
++                                           ImVec2(0.0f, height));
++    *hovered = usable && ImGui::IsItemHovered();
++    const ImVec2 min = ImGui::GetItemRectMin();
++    const ImVec2 max = ImGui::GetItemRectMax();
++    ImDrawList* draw = ImGui::GetWindowDrawList();
++    if (selected) {
++        draw->AddRectFilled(min, max, ImGui::GetColorU32(ImVec4(accent.x, accent.y, accent.z, 0.38f)), 3.0f * scale);
++        draw->AddRectFilled(min, ImVec2(min.x + 3.0f * scale, max.y), ImGui::GetColorU32(accent), 1.5f * scale);
++    }
++    const float pad = ImGui::GetFontSize() * 0.55f;
++    const float y = min.y + (height - ImGui::GetFontSize()) * 0.5f;
++    draw->AddText(ImVec2(min.x + pad, y), ImGui::GetColorU32(usable ? ImGuiCol_Text : ImGuiCol_TextDisabled),
++                  Info(cheat).label);
++    char value[64] = {};
++    bool lit = false;
++    const char* text = runtime::ValueText(cheat);
++    if (!usable) {
++        std::snprintf(value, sizeof(value), "%s", text);
++    } else {
++        lit = !IsOff(cheat, runtime::MenuValue(cheat));
++        if (selected) std::snprintf(value, sizeof(value), "<  %s  >", text);
++        else std::snprintf(value, sizeof(value), "%s", text);
++    }
++    draw->AddText(ImVec2(max.x - pad - ImGui::CalcTextSize(value).x, y),
++                  ImGui::GetColorU32(lit ? accent : dim), value);
++    if (usable && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Info(cheat).help);
++    ImGui::PopID();
++    return pressed;
++}
++
++} // namespace
++
++bool Visible() {
++    return g_state.load(std::memory_order_acquire) == static_cast<uint8_t>(MenuState::Open);
++}
++
++bool Captures() {
++    return g_state.load(std::memory_order_acquire) != static_cast<uint8_t>(MenuState::Closed);
++}
++
++void Toggle() {
++    ToggleFromKey();
++}
++
++void ForceClose(const char* reason) {
++    std::lock_guard lock(g_mutex);
++    if (!g_life.ForceClose()) return;
++    g_held.Clear();
++    g_events.clear();
++    PublishState();
++}
++
++bool ProcessEvent(const SDL_Event& event) {
++    if (event.type == WakeEventType()) return true;
++    if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) && event.key.key == SDLK_F10) {
++        if (event.type == SDL_EVENT_KEY_DOWN && event.key.repeat == 0) {
++            ToggleFromKey();
++        }
++        return true;
++    }
++    if (!Captures()) return false;
++    RawEvent raw;
++    switch (event.type) {
++    case SDL_EVENT_KEY_DOWN:
++    case SDL_EVENT_KEY_UP:
++        if (event.key.repeat != 0) return true;
++        raw.kind = RawEvent::Kind::Key;
++        raw.down = event.type == SDL_EVENT_KEY_DOWN;
++        raw.code = static_cast<int>(event.key.key);
++        {
++            std::lock_guard lock(g_mutex);
++            g_held.KeyboardKey(static_cast<int>(event.key.scancode), raw.down);
++        }
++        Queue(raw);
++        return true;
++    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
++    case SDL_EVENT_GAMEPAD_BUTTON_UP:
++        raw.kind = RawEvent::Kind::PadButton;
++        raw.down = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
++        raw.code = event.gbutton.button;
++        raw.pad = static_cast<uint32_t>(event.gbutton.which);
++        if (raw.down) Libs::Controller::PadPressed(static_cast<int>(raw.pad));
++        {
++            std::lock_guard lock(g_mutex);
++            g_held.PadButton(raw.pad, raw.code, raw.down);
++        }
++        Queue(raw);
++        return true;
++    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
++        const float value = static_cast<float>(event.gaxis.value) / kAxisMax;
++        raw.kind = RawEvent::Kind::PadAxis;
++        raw.code = event.gaxis.axis;
++        raw.pad = static_cast<uint32_t>(event.gaxis.which);
++        raw.x = value;
++        {
++            std::lock_guard lock(g_mutex);
++            g_held.PadAxis(raw.pad, raw.code, value);
++        }
++        if (raw.code == SDL_GAMEPAD_AXIS_LEFTX || raw.code == SDL_GAMEPAD_AXIS_LEFTY) Queue(raw);
++        return true;
++    }
++    case SDL_EVENT_MOUSE_MOTION:
++        raw.kind = RawEvent::Kind::MouseMove;
++        raw.x = event.motion.x;
++        raw.y = event.motion.y;
++        Queue(WithWindow(raw, event));
++        return true;
++    case SDL_EVENT_MOUSE_BUTTON_DOWN:
++    case SDL_EVENT_MOUSE_BUTTON_UP:
++        raw.kind = RawEvent::Kind::MouseButton;
++        raw.down = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
++        raw.code = event.button.button;
++        raw.x = event.button.x;
++        raw.y = event.button.y;
++        {
++            std::lock_guard lock(g_mutex);
++            g_held.MouseButton(raw.code, raw.down);
++        }
++        Queue(WithWindow(raw, event));
++        return true;
++    case SDL_EVENT_MOUSE_WHEEL:
++        raw.kind = RawEvent::Kind::MouseWheel;
++        raw.x = event.wheel.x;
++        raw.y = event.wheel.y;
++        Queue(raw);
++        return true;
++    case SDL_EVENT_TEXT_INPUT:
++    case SDL_EVENT_TEXT_EDITING:
++    case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
++    case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
++    case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
++    case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
++    case SDL_EVENT_FINGER_DOWN:
++    case SDL_EVENT_FINGER_MOTION:
++    case SDL_EVENT_FINGER_UP:
++        return true;
++    default:
++        return false;
++    }
++}
++
++void DrainInput() {
++    if (ImGui::GetCurrentContext() == nullptr) return;
++    ImGuiIO& io = ImGui::GetIO();
++    std::vector<RawEvent> events;
++    MenuState state;
++    uint64_t generation;
++    {
++        std::lock_guard lock(g_mutex);
++        events.swap(g_events);
++        state = g_life.state();
++        generation = g_generation;
++    }
++    const bool drawn = state == MenuState::Open;
++    if (g_cursor_drawn != drawn) {
++        g_cursor_drawn = drawn;
++        io.MouseDrawCursor = drawn;
++        io.ClearInputMouse();
++    }
++    if (state == MenuState::Closed) {
++        if (g_seen_generation != generation) g_seen_generation = generation;
++        g_nav.Clear();
++        g_stick_x = g_stick_y = 0.0f;
++        return;
++    }
++    const double now = Now();
++    const uint32_t supported = runtime::SupportedMask();
++    if (g_seen_generation != generation) {
++        g_seen_generation = generation;
++        g_nav.Clear();
++        g_stick_x = g_stick_y = 0.0f;
++        g_list.Open(supported);
++        io.ClearInputKeys();
++        io.ClearInputMouse();
++    }
++    for (const RawEvent& event : events) Apply(event, io, now);
++    std::array<Command, 8> commands{};
++    const size_t count = g_nav.Poll(now, &commands);
++    if (state == MenuState::Open) {
++        for (size_t i = 0; i < count; ++i) Run(commands[i], supported);
++        return;
++    }
++    std::lock_guard lock(g_mutex);
++    if (g_life.Step(g_held.Any(), now)) {
++        g_held.Clear();
++        g_events.clear();
++        PublishState();
++        WakeWindowLoop();
++    }
++}
++
++void Draw(float performance_bottom) {
++    if (!Visible() || ImGui::GetCurrentContext() == nullptr) return;
++    ImGuiIO& io = ImGui::GetIO();
++    const Layout layout = ComputeLayout(io.DisplaySize.x, io.DisplaySize.y, performance_bottom);
++    const uint32_t supported = runtime::SupportedMask();
++    g_list.Clamp(supported);
++
++    const ImVec4 accent(0.35f, 0.62f, 1.0f, 1.0f);
++    const ImVec4 dim(0.64f, 0.66f, 0.76f, 1.0f);
++    const float scale = layout.scale;
++    ImGui::SetNextWindowPos(ImVec2(layout.x, layout.top), ImGuiCond_Always);
++    ImGui::SetNextWindowSizeConstraints(ImVec2(layout.width, 0.0f), ImVec2(layout.width, layout.max_height));
++    ImGui::SetNextWindowBgAlpha(0.92f);
++    ImGui::PushFont(nullptr, 16.0f * scale);
++    ImGui::PushStyleColor(ImGuiCol_Border, accent);
++    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * scale);
++    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * scale, 8.0f * scale));
++    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
++    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * scale, 4.0f * scale));
++    constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
++                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
++                                       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav |
++                                       ImGuiWindowFlags_AlwaysAutoResize;
++    if (ImGui::Begin("##astro_cheat_menu", nullptr, flags)) {
++        ImGui::TextColored(accent, "%s", kMenuTitle);
++        ImGui::SameLine();
++        ImGui::TextDisabled("  %s", kMenuNote);
++        ImGui::Separator();
++        int hovered_row = -1;
++        int clicked_row = -1;
++        for (size_t row = 0; row < kRowCount; ++row) {
++            const bool selected = static_cast<int>(row) == g_list.selected;
++            bool hovered = false;
++            if (DrawRow(row, selected, RowUsable(row, supported), scale, accent, dim, &hovered)) {
++                clicked_row = static_cast<int>(row);
++            }
++            if (hovered) hovered_row = static_cast<int>(row);
++            if (selected && g_list.reveal) {
++                ImGui::SetScrollHereY(0.5f);
++                g_list.reveal = false;
++            }
++        }
++        if (hovered_row >= 0 && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f)) g_list.Hover(hovered_row, supported);
++        if (clicked_row >= 0) {
++            g_list.Hover(clicked_row, supported);
++            Run(Command::Confirm, supported);
++        }
++        ImGui::Separator();
++        ImFont* font = ImGui::GetFont();
++        const bool ps_symbols = font != nullptr && font->IsGlyphInFont(0x00D7) && font->IsGlyphInFont(0x25CB);
++        ImGui::TextColored(dim, "Up/Down select   Left/Right change");
++        ImGui::TextColored(dim, "%s", PromptLine(ps_symbols));
++        if (supported == 0) {
++            ImGui::TextWrapped("The game parameter tree is not ready or this build is not supported. Cheats stay Off.");
++        }
++    }
++    ImGui::End();
++    ImGui::PopStyleVar(4);
++    ImGui::PopStyleColor();
++    ImGui::PopFont();
++}
++
++} // namespace astro::cheats::menu
+diff --git a/src/hybrid/cheats/astroCheatMenu.h b/src/hybrid/cheats/astroCheatMenu.h
+new file mode 100644
+index 00000000..954dc90e
+--- /dev/null
++++ b/src/hybrid/cheats/astroCheatMenu.h
+@@ -0,0 +1,23 @@
++// The F10 cheat menu. It reuses the ImGui context and Vulkan backend that already draw the
++// performance and system overlays; it never creates a second renderer.
++#pragma once
++
++union SDL_Event;
++
++namespace astro::cheats::menu {
++
++// The panel is on screen.
++bool Visible();
++// The panel is on screen or just closing: input still belongs to the menu and the game gets none.
++bool Captures();
++void Toggle();
++// Closes at once, e.g. when the window loses focus.
++void ForceClose(const char* reason);
++// Draws below the performance overlay, whose real bottom edge is `performance_bottom` (0: not drawn).
++void Draw(float performance_bottom);
++// Returns true when the event belongs to the menu and must not reach the game.
++bool ProcessEvent(const SDL_Event& event);
++// Applies the queued input on the render thread, before ImGui::NewFrame.
++void DrainInput();
++
++} // namespace astro::cheats::menu
+diff --git a/src/hybrid/cheats/astroCheatRuntime.cpp b/src/hybrid/cheats/astroCheatRuntime.cpp
+new file mode 100644
+index 00000000..5180ed9c
+--- /dev/null
++++ b/src/hybrid/cheats/astroCheatRuntime.cpp
+@@ -0,0 +1,851 @@
++#include "astroCheatRuntime.h"
++#include "astro_param_tree.h"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string_view>
++#include <vector>
++
++#if defined(_WIN32)
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#elif defined(__linux__)
++#include <dlfcn.h>
++#include <link.h>
++#include <sys/types.h>
++#include <unistd.h>
++#else
++#define ASTRO_CHEATS_UNSUPPORTED_PLATFORM
++#endif
++
++namespace astro::cheats::runtime {
++namespace {
++
++using ParamMemory = cheats::ParamMemory;
++using ParamHeader = cheats::ParamHeader;
++using ParamKind = cheats::ParamKind;
++
++#if defined(_WIN32)
++
++bool MemoryReadable(void*, uintptr_t address, size_t size) {
++    SIZE_T left = size;
++    uintptr_t cursor = address;
++    while (left != 0) {
++        MEMORY_BASIC_INFORMATION info;
++        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) == 0) return false;
++        if (info.State != MEM_COMMIT) return false;
++        if ((info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
++        const uintptr_t base = reinterpret_cast<uintptr_t>(info.BaseAddress);
++        const uintptr_t end = base + info.RegionSize;
++        if (cursor < base || cursor >= end) return false;
++        const size_t chunk = static_cast<size_t>(std::min<uintptr_t>(left, end - cursor));
++        cursor += chunk;
++        left -= chunk;
++    }
++    return true;
++}
++
++bool MemoryWritable(void*, uintptr_t address, size_t size) {
++    SIZE_T left = size;
++    uintptr_t cursor = address;
++    while (left != 0) {
++        MEMORY_BASIC_INFORMATION info;
++        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) == 0) return false;
++        if (info.State != MEM_COMMIT) return false;
++        if ((info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
++        const DWORD protect = info.Protect & 0xffu;
++        if (protect != PAGE_READWRITE && protect != PAGE_WRITECOPY &&
++            protect != PAGE_EXECUTE_READWRITE && protect != PAGE_EXECUTE_WRITECOPY) {
++            return false;
++        }
++        const uintptr_t base = reinterpret_cast<uintptr_t>(info.BaseAddress);
++        const uintptr_t end = base + info.RegionSize;
++        if (cursor < base || cursor >= end) return false;
++        const size_t chunk = static_cast<size_t>(std::min<uintptr_t>(left, end - cursor));
++        cursor += chunk;
++        left -= chunk;
++    }
++    return true;
++}
++
++bool MemoryRead(void*, uintptr_t address, void* destination, size_t size) {
++    if (!MemoryReadable(nullptr, address, size)) return false;
++    std::memcpy(destination, reinterpret_cast<const void*>(address), size);
++    return true;
++}
++
++bool MemoryWrite(void*, uintptr_t address, const void* source, size_t size) {
++    if (!MemoryWritable(nullptr, address, size)) return false;
++    std::memcpy(reinterpret_cast<void*>(address), source, size);
++    return true;
++}
++
++std::atomic<uintptr_t> g_image_override{0};
++
++uintptr_t ModuleBase() {
++    const uintptr_t forced = g_image_override.load(std::memory_order_relaxed);
++    return forced != 0 ? forced : reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
++}
++
++uint32_t ModuleImageSize(uintptr_t base) {
++    if (base == 0 || !MemoryReadable(nullptr, base, sizeof(IMAGE_DOS_HEADER))) return 0;
++    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
++    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return 0;
++    const uintptr_t nt_address = base + static_cast<uintptr_t>(dos->e_lfanew);
++    if (!MemoryReadable(nullptr, nt_address, sizeof(IMAGE_NT_HEADERS))) return 0;
++    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(nt_address);
++    return nt->Signature == IMAGE_NT_SIGNATURE ? nt->OptionalHeader.SizeOfImage : 0;
++}
++
++uint32_t CurrentThreadId() {
++    return GetCurrentThreadId();
++}
++
++bool ThreadAlive(uint32_t id) {
++    HANDLE handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
++    if (handle == nullptr) return false;
++    DWORD code = 0;
++    const bool alive = GetExitCodeThread(handle, &code) && code == STILL_ACTIVE;
++    CloseHandle(handle);
++    return alive;
++}
++
++#elif defined(__linux__)
++
++struct MapRange {
++    uintptr_t begin;
++    uintptr_t end;
++    bool readable;
++    bool writable;
++};
++
++std::mutex g_maps_mutex;
++std::vector<MapRange> g_maps;
++
++void RefreshMaps() {
++    std::vector<MapRange> maps;
++    FILE* file = std::fopen("/proc/self/maps", "r");
++    if (file == nullptr) {
++        std::lock_guard lock(g_maps_mutex);
++        g_maps.clear();
++        return;
++    }
++    char line[512];
++    while (std::fgets(line, sizeof(line), file) != nullptr) {
++        unsigned long long begin = 0;
++        unsigned long long end = 0;
++        char perms[8] = {};
++        if (std::sscanf(line, "%llx-%llx %7s", &begin, &end, perms) != 3) continue;
++        MapRange range{static_cast<uintptr_t>(begin), static_cast<uintptr_t>(end),
++                       perms[0] == 'r', perms[1] == 'w'};
++        if (range.end > range.begin) maps.push_back(range);
++    }
++    std::fclose(file);
++    std::lock_guard lock(g_maps_mutex);
++    g_maps = std::move(maps);
++}
++
++bool RangeHas(uintptr_t address, size_t size, bool writable) {
++    if (size == 0) return false;
++    std::lock_guard lock(g_maps_mutex);
++    const uintptr_t end = address + size;
++    if (end < address) return false;
++    for (const MapRange& range : g_maps) {
++        if (address >= range.begin && end <= range.end) {
++            return range.readable && (!writable || range.writable);
++        }
++    }
++    return false;
++}
++
++bool MemoryReadable(void*, uintptr_t address, size_t size) {
++    if (!RangeHas(address, size, false)) {
++        RefreshMaps();
++        return RangeHas(address, size, false);
++    }
++    return true;
++}
++
++bool MemoryWritable(void*, uintptr_t address, size_t size) {
++    if (!RangeHas(address, size, true)) {
++        RefreshMaps();
++        return RangeHas(address, size, true);
++    }
++    return true;
++}
++
++bool MemoryRead(void*, uintptr_t address, void* destination, size_t size) {
++    if (!MemoryReadable(nullptr, address, size)) return false;
++    std::memcpy(destination, reinterpret_cast<const void*>(address), size);
++    return true;
++}
++
++bool MemoryWrite(void*, uintptr_t address, const void* source, size_t size) {
++    if (!MemoryWritable(nullptr, address, size)) return false;
++    std::memcpy(reinterpret_cast<void*>(address), source, size);
++    return true;
++}
++
++uintptr_t ModuleBase() { return 0; }
++uint32_t ModuleImageSize(uintptr_t) { return 0; }
++uint32_t CurrentThreadId() { return static_cast<uint32_t>(gettid()); }
++bool ThreadAlive(uint32_t) { return true; }
++
++#else
++
++bool MemoryReadable(void*, uintptr_t, size_t) { return false; }
++bool MemoryWritable(void*, uintptr_t, size_t) { return false; }
++bool MemoryRead(void*, uintptr_t, void*, size_t) { return false; }
++bool MemoryWrite(void*, uintptr_t, const void*, size_t) { return false; }
++uintptr_t ModuleBase() { return 0; }
++uint32_t ModuleImageSize(uintptr_t) { return 0; }
++uint32_t CurrentThreadId() { return 1; }
++bool ThreadAlive(uint32_t) { return true; }
++
++#endif
++
++const ParamMemory g_memory{nullptr, MemoryReadable, MemoryWritable, MemoryRead, MemoryWrite};
++
++constexpr uintptr_t kCoinCounterOffset = 0x128;
++constexpr float kInfiniteHoverSeconds = 3600.0f;
++// The submit NIDs run several times per frame; the tree walk and the coin poll need far less.
++constexpr auto kTickInterval = std::chrono::milliseconds(10);
++constexpr auto kOwnerCheckInterval = std::chrono::milliseconds(250);
++constexpr uint64_t kApplyEveryTicks = 3;
++constexpr uint64_t kIdleApplyEveryTicks = 15;
++constexpr uint64_t kRefreshEveryTicks = 60;
++
++// One tweakable value of the game's parameter tree and what is known about it.
++struct ParamSlot {
++    const char* name = "";
++    ParamKind kind = ParamKind::Float;
++    uint32_t hash = 0;
++    uintptr_t node = 0;
++    uintptr_t address = 0;
++    float original_float = 0.0f;
++    float written_float = 0.0f;
++    int32_t original_bool = 0;
++    int32_t written_bool = 0;
++    bool captured = false;
++    bool applied = false;
++
++    bool IsFloat() const { return kind == ParamKind::Float; }
++
++    bool ReadValue(uintptr_t at, float* number, int32_t* flag) const {
++        return IsFloat() ? cheats::ReadParamFloat(g_memory, at, number) : cheats::ReadParamBool(g_memory, at, flag);
++    }
++
++    bool PlausibleFloat(float value) const { return std::isfinite(value) && value > 0.0f && value <= 1.0e6f; }
++
++    // True when the game's current effective node is the one written before.
++    bool StillAt() const { return node != 0 && address != 0 && cheats::EffectiveParamNode(g_memory, node) == address; }
++
++    void Forget() {
++        address = 0;
++        captured = false;
++        applied = false;
++    }
++
++    // Puts the value back only if the node it was written to is still the one the game reads; a
++    // node that is gone cannot be proven alive, so nothing is written to it.
++    void Restore() {
++        if (!captured || !applied) return;
++        if (StillAt()) {
++            if (IsFloat()) {
++                float value = 0.0f;
++                if (cheats::ReadParamFloat(g_memory, address, &value) && value == written_float) {
++                    cheats::WriteParamFloat(g_memory, address, original_float);
++                }
++            } else {
++                int32_t value = 0;
++                if (cheats::ReadParamBool(g_memory, address, &value) && value == written_bool) {
++                    cheats::WriteParamBool(g_memory, address, original_bool);
++                }
++            }
++        }
++        applied = false;
++    }
++
++    bool Refresh(uintptr_t found_node) {
++        uint8_t found_kind = 0;
++        node = found_node;
++        if (found_node == 0) {
++            Restore();
++            Forget();
++            return false;
++        }
++        if (!cheats::ReadParamField(g_memory, found_node + cheats::kParamKind, &found_kind) ||
++            found_kind != static_cast<uint8_t>(kind)) {
++            Forget();
++            return false;
++        }
++        const uintptr_t effective = cheats::EffectiveParamNode(g_memory, found_node);
++        if (effective == 0) {
++            Forget();
++            return false;
++        }
++        if (effective != address) {
++            Restore();
++            address = effective;
++            captured = false;
++            applied = false;
++        }
++        float number = 0.0f;
++        int32_t flag = 0;
++        if (!ReadValue(address, &number, &flag) || (IsFloat() && !PlausibleFloat(number))) {
++            captured = false;
++            applied = false;
++            return false;
++        }
++        if (IsFloat()) {
++            if (!captured || (applied && number != written_float)) original_float = number;
++        } else if (!captured || (applied && flag != written_bool)) {
++            original_bool = flag;
++        }
++        captured = true;
++        return true;
++    }
++
++    void ApplyFloat(float value) {
++        if (!captured || !StillAt()) return;
++        float current = 0.0f;
++        int32_t unused = 0;
++        if (!ReadValue(address, &current, &unused) || !PlausibleFloat(current)) {
++            applied = false;
++            return;
++        }
++        if (applied && current != written_float) original_float = current;
++        if (current == value || cheats::WriteParamFloat(g_memory, address, value)) {
++            written_float = value;
++            applied = true;
++        }
++    }
++
++    void ApplyBool(int32_t value) {
++        if (!captured || !StillAt()) return;
++        float unused = 0.0f;
++        int32_t current = 0;
++        if (!ReadValue(address, &unused, &current)) {
++            applied = false;
++            return;
++        }
++        if (applied && current != written_bool) original_bool = current;
++        if (current == value || cheats::WriteParamBool(g_memory, address, value)) {
++            written_bool = value;
++            applied = true;
++        }
++    }
++};
++
++enum class ImageState : uint8_t { Unknown, Verified, Rejected };
++
++struct RootState {
++    const char* name = "";
++    uint32_t hash = 0;
++    uintptr_t address = 0;
++    const char* problem = "not read";
++    uint32_t found_hash = 0;
++    uint8_t kind = 0;
++
++    bool Ok() const { return problem == nullptr; }
++};
++
++struct RuntimeData {
++    std::mutex mutex;
++    std::array<int, kCheatCount> saved{};
++    cheats::Session session;
++    std::atomic<uint32_t> supported{0};
++    std::atomic<bool> coin_found{false};
++    std::atomic<uint32_t> game_thread{0};
++    std::atomic<int64_t> owner_checked_ms{0};
++    std::atomic<bool> pending_apply{false};
++    std::atomic<bool> stopping{false};
++    bool stopped = false;
++    std::chrono::steady_clock::time_point next_tick{};
++    bool coin_started = false;
++    bool initialized = false;
++    uint64_t tick = 0;
++    uintptr_t image_base = 0;
++    ImageState image = ImageState::Unknown;
++    uintptr_t manager_root = 0;
++
++    RootState hero{"Hero", cheats::kHeroHash};
++    RootState move{"Move", cheats::kMoveHash};
++    RootState speed{"Speed", cheats::kSpeedHash};
++    RootState jump{"Jump", cheats::kJumpHash};
++    RootState hover{"Hover", cheats::kHoverHash};
++
++    ParamSlot speed_base{"speed_base", ParamKind::Float, cheats::kBaseSpeedHash};
++    ParamSlot speed_max{"speed_max", ParamKind::Float, cheats::kMaxSpeedHash};
++    ParamSlot jump_min{"jump_min", ParamKind::Float, cheats::kHeightMinHash};
++    ParamSlot jump_max{"jump_max", ParamKind::Float, cheats::kHeightMaxHash};
++    ParamSlot jump_max_speed_y{"jump_max_speed_y", ParamKind::Float, cheats::kMaxSpeedYHash};
++    ParamSlot hover_duration{"hover_duration", ParamKind::Float, cheats::kMaxDurationHash};
++    ParamSlot hover_continuous{"hover_continuous", ParamKind::Bool, cheats::kContinuousHash};
++    ParamSlot invincible{"invincible", ParamKind::Bool, cheats::kInvincibleHash};
++
++    uintptr_t coin_counter = 0;
++    int previous_total = 0;
++    int previous_temp = 0;
++    bool previous_valid = false;
++};
++
++RuntimeData& Data() {
++    static RuntimeData data;
++    return data;
++}
++
++std::array<ParamSlot*, 8> AllSlots(RuntimeData& data) {
++    return {&data.speed_base, &data.speed_max, &data.jump_min, &data.jump_max, &data.jump_max_speed_y,
++            &data.hover_duration, &data.hover_continuous, &data.invincible};
++}
++
++bool ReadU64(uintptr_t address, uintptr_t* value) {
++    return MemoryRead(nullptr, address, value, sizeof(*value));
++}
++
++uintptr_t Global(uintptr_t base, uintptr_t rva) {
++    uintptr_t value = 0;
++    if (base == 0) return 0;
++    if (!ReadU64(base + rva, &value)) return 0;
++    return value;
++}
++
++// A root is a group node of the expected name; anything else is another object or not built yet.
++void ProbeRoot(RootState& root, uintptr_t address, bool check_hash) {
++    root.address = address;
++    root.found_hash = 0;
++    root.kind = 0;
++    if (address == 0) {
++        root.problem = "global is null: the game has not built this block yet";
++    } else {
++        cheats::ParamHeader header;
++        if (!cheats::ReadParamHeader(g_memory, address, &header)) {
++            root.problem = "header unreadable or misaligned";
++        } else {
++            root.found_hash = header.hash;
++            root.kind = header.kind;
++            if (!cheats::IsGroup(header)) root.problem = "not a group node";
++            else if (check_hash && header.hash != root.hash) root.problem = "hash mismatch";
++            else root.problem = nullptr;
++        }
++    }
++}
++
++uintptr_t FindDirectChild(uintptr_t group, uint32_t hash) {
++    if (group == 0) return 0;
++    cheats::ParamHeader header;
++    if (!cheats::ReadParamHeader(g_memory, group, &header) || !cheats::IsGroup(header)) return 0;
++    uintptr_t child = header.first;
++    for (int i = 0; child != 0 && i < cheats::kParamMaxVisits; ++i) {
++        cheats::ParamHeader child_header;
++        if (!cheats::ReadParamHeader(g_memory, child, &child_header) || child_header.parent != group) return 0;
++        if (child_header.hash == hash) return child;
++        if (child_header.next == child) return 0;
++        child = child_header.next;
++    }
++    return 0;
++}
++
++uintptr_t FindChild(uintptr_t root, uint32_t hash) {
++    if (root == 0) return 0;
++    cheats::ParamWalk walk{g_memory};
++    uintptr_t found = 0;
++    walk.Find(root, hash, &found);
++    return found == root ? 0 : found;
++}
++
++uintptr_t FindNested(uintptr_t root, uint32_t parent, uint32_t child) {
++    if (root == 0) return 0;
++    cheats::ParamWalk walk{g_memory};
++    uintptr_t found = 0;
++    walk.FindChild(root, parent, child, &found);
++    return found;
++}
++
++const char* Env(Cheat cheat) {
++    return std::getenv(Info(cheat).environment);
++}
++
++// The exact code that publishes the globals must be present; anything else is another build.
++bool ImageVerified(uintptr_t base) {
++    RuntimeData& data = Data();
++    if (base == data.image_base && data.image != ImageState::Unknown) {
++        return data.image == ImageState::Verified;
++    }
++    data.image_base = base;
++    data.image = ImageState::Rejected;
++    const char* failed = nullptr;
++    const uint32_t size = ModuleImageSize(base);
++    if (size != cheats::kImageSize) failed = "image size";
++    for (const cheats::ImageBytes& check : cheats::kImageChecks) {
++        if (failed != nullptr) break;
++        const size_t length = std::max<size_t>(check.bytes.size(), check.global_rva != 0 ? 7 : 0);
++        std::array<uint8_t, 96> code{};
++        if (length > code.size() || !MemoryRead(nullptr, base + check.rva, code.data(), length) ||
++            !cheats::ImageBytesMatch(check, code.data(), length)) {
++            failed = check.name;
++        }
++    }
++    if (failed == nullptr) data.image = ImageState::Verified;
++    return failed == nullptr;
++}
++
++bool CoinLoad(uintptr_t address, int32_t* value) {
++    if (address == 0 || (address & 3u) != 0 || !MemoryReadable(nullptr, address, sizeof(int32_t))) {
++        return false;
++    }
++    *value = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(address)).load(std::memory_order_relaxed);
++    return true;
++}
++
++void RefreshCoinCounter(uintptr_t base, uint32_t* mask) {
++    RuntimeData& data = Data();
++    const uintptr_t manager = Global(base, cheats::kGameManagerRva);
++    data.manager_root = manager;
++    uintptr_t counter = 0;
++    if (manager == 0) return;
++    if (!MemoryReadable(nullptr, manager + kCoinCounterOffset, sizeof(counter)) ||
++        !ReadU64(manager + kCoinCounterOffset, &counter) || counter == 0) {
++        data.coin_counter = 0;
++        data.previous_valid = false;
++        data.coin_found.store(false, std::memory_order_relaxed);
++        return;
++    }
++    const bool shape = (counter & 3u) == 0 && MemoryWritable(nullptr, counter, 8);
++    int32_t total = 0;
++    int32_t temp = 0;
++    if (!shape || !CoinLoad(counter, &total) || !CoinLoad(counter + 4, &temp) || total < 0 ||
++        total > cheats::kCoinCap || temp < 0 || temp > cheats::kCoinCap) {
++        data.coin_counter = 0;
++        data.previous_valid = false;
++        data.coin_found.store(false, std::memory_order_relaxed);
++        return;
++    }
++    if (!data.coin_started) {
++        data.coin_started = true;
++    }
++    if (data.coin_counter != counter) {
++        data.coin_counter = counter;
++        data.previous_valid = false;
++    }
++    data.coin_found.store(true, std::memory_order_relaxed);
++    *mask |= cheats::Bit(Cheat::CoinMultiplier);
++
++}
++
++bool EnvBuildUnsupported() {
++    const char* title = std::getenv("ASTROHYBRID_GAME_TITLE_ID");
++    const char* version = std::getenv("ASTROHYBRID_GAME_VERSION");
++    if (title == nullptr || version == nullptr || title[0] == '\0' || version[0] == '\0') {
++        return false;
++    }
++    return cheats::SupportedForBuild(title, version) == 0;
++}
++
++void ClearRoots(RuntimeData& data) {
++    for (ParamSlot* slot : AllSlots(data)) {
++        slot->Restore();
++        slot->Forget();
++        slot->node = 0;
++    }
++    data.coin_counter = 0;
++    data.previous_valid = false;
++    data.coin_found.store(false, std::memory_order_relaxed);
++    data.supported.store(0, std::memory_order_relaxed);
++}
++
++void RefreshLocked() {
++    RuntimeData& data = Data();
++    const uintptr_t base = ModuleBase();
++    // Only the Windows PE produced by the relinker is verified; the Linux ELF layout is not.
++    if (base == 0 || EnvBuildUnsupported() || !ImageVerified(base)) {
++        ClearRoots(data);
++        return;
++    }
++    uint32_t mask = 0;
++    ProbeRoot(data.hero, Global(base, cheats::kHeroRva), true);
++    ProbeRoot(data.move, Global(base, cheats::kHeroMoveRva), true);
++    ProbeRoot(data.speed, Global(base, cheats::kHeroSpeedRva), true);
++    ProbeRoot(data.jump, Global(base, cheats::kHeroJumpRva), true);
++    ProbeRoot(data.hover, Global(base, cheats::kHoverRva), true);
++    const uintptr_t hero = data.hero.Ok() ? data.hero.address : 0;
++    const uintptr_t move = data.move.Ok() ? data.move.address : FindDirectChild(hero, cheats::kMoveHash);
++    const uintptr_t speed = data.speed.Ok() ? data.speed.address : FindDirectChild(move, cheats::kSpeedHash);
++    const uintptr_t jump = data.jump.Ok() ? data.jump.address : FindDirectChild(hero, cheats::kJumpHash);
++
++    data.speed_base.Refresh(FindDirectChild(speed, cheats::kBaseSpeedHash));
++    data.speed_max.Refresh(FindDirectChild(speed, cheats::kMaxSpeedHash));
++    data.jump_min.Refresh(FindDirectChild(jump, cheats::kHeightMinHash));
++    data.jump_max.Refresh(FindDirectChild(jump, cheats::kHeightMaxHash));
++    data.jump_max_speed_y.Refresh(FindDirectChild(jump, cheats::kMaxSpeedYHash));
++
++    const uintptr_t hover = data.hover.Ok() ? data.hover.address : 0;
++    data.hover_duration.Refresh(hover != 0 ? FindChild(hover, cheats::kMaxDurationHash) : 0);
++    data.hover_continuous.Refresh(hover != 0 ? FindChild(hover, cheats::kContinuousHash) : 0);
++
++    const uintptr_t invincible = hero != 0 ? FindNested(hero, cheats::kDebugHash, cheats::kInvincibleHash) : 0;
++    data.invincible.Refresh(invincible);
++
++    if (data.speed_base.captured && data.speed_max.captured) mask |= cheats::Bit(Cheat::MovementSpeed);
++    if (data.jump_min.captured && data.jump_max.captured) mask |= cheats::Bit(Cheat::JumpHeight);
++    if (data.hover_duration.captured) mask |= cheats::Bit(Cheat::InfiniteGlide);
++    if (data.invincible.captured) mask |= cheats::Bit(Cheat::InfiniteHealth);
++    RefreshCoinCounter(base, &mask);
++
++    data.supported.store(mask, std::memory_order_relaxed);
++}
++
++// True while every block the slots were resolved from is the one the game still holds.
++bool RootsCurrent() {
++    const uintptr_t base = ModuleBase();
++    if (base == 0) return true;
++    const RuntimeData& data = Data();
++    if (data.image != ImageState::Verified) return true;
++    return Global(base, cheats::kHeroRva) == data.hero.address &&
++           Global(base, cheats::kHeroMoveRva) == data.move.address &&
++           Global(base, cheats::kHeroSpeedRva) == data.speed.address &&
++           Global(base, cheats::kHeroJumpRva) == data.jump.address &&
++           Global(base, cheats::kHoverRva) == data.hover.address &&
++           Global(base, cheats::kGameManagerRva) == data.manager_root;
++}
++
++int EffectiveLocked(Cheat cheat) {
++    RuntimeData& data = Data();
++    return cheats::GatedValue(cheat, data.session.Effective(cheat, data.saved[cheats::Index(cheat)]), false,
++                              data.supported.load(std::memory_order_relaxed));
++}
++
++void ApplyScaled(ParamSlot& slot, bool on, float scale) {
++    if (on) {
++        slot.ApplyFloat(slot.original_float * scale);
++    } else {
++        slot.Restore();
++    }
++}
++
++bool AnyCheatOn() {
++    for (size_t i = 0; i < kCheatCount; ++i) {
++        if (EffectiveLocked(static_cast<Cheat>(i)) != OffValue(static_cast<Cheat>(i))) return true;
++    }
++    return false;
++}
++
++void ApplyLocked() {
++    RuntimeData& data = Data();
++    // Every slot is resolved again right before it is written: a node is only touched while the
++    // game still reads it through the same effective address.
++    for (ParamSlot* slot : AllSlots(data)) {
++        if (slot->node != 0) slot->Refresh(slot->node);
++    }
++
++    const int jump = EffectiveLocked(Cheat::JumpHeight);
++    const float height_scale = jump == 0 ? 1.0f : cheats::SpeedMultiplier(jump);
++    const float speed_y_scale = jump == 0 ? 1.0f : cheats::JumpVelocityScale(jump);
++    ApplyScaled(data.jump_min, jump != 0, height_scale);
++    ApplyScaled(data.jump_max, jump != 0, height_scale);
++    ApplyScaled(data.jump_max_speed_y, jump != 0, speed_y_scale);
++
++    const int speed = EffectiveLocked(Cheat::MovementSpeed);
++    const float speed_scale = speed == 0 ? 1.0f : cheats::SpeedMultiplier(speed);
++    ApplyScaled(data.speed_base, speed != 0, speed_scale);
++    ApplyScaled(data.speed_max, speed != 0, speed_scale);
++
++    if (EffectiveLocked(Cheat::InfiniteGlide) != 0) {
++        data.hover_duration.ApplyFloat(kInfiniteHoverSeconds);
++        data.hover_continuous.ApplyBool(1);
++    } else {
++        data.hover_duration.Restore();
++        data.hover_continuous.Restore();
++    }
++
++    if (EffectiveLocked(Cheat::InfiniteHealth) != 0) {
++        data.invincible.ApplyBool(1);
++    } else {
++        data.invincible.Restore();
++    }
++}
++
++// A pickup raises the pending count; the extra coins join it, and the game banks the whole amount
++// itself, so the balance, the HUD and the save mirror stay consistent.
++void CoinTickLocked() {
++    RuntimeData& data = Data();
++    if (data.coin_counter == 0 || !MemoryWritable(nullptr, data.coin_counter, 8)) return;
++    int32_t total = 0;
++    int32_t temp = 0;
++    if (!CoinLoad(data.coin_counter, &total) || !CoinLoad(data.coin_counter + 4, &temp)) return;
++    if (total < 0 || total > cheats::kCoinCap || temp < 0 || temp > cheats::kCoinCap) {
++        data.previous_valid = false;
++        return;
++    }
++    if (data.previous_valid && cheats::IsCoinPickup(data.previous_total, data.previous_temp, total, temp)) {
++        const int delta = temp - data.previous_temp;
++        const int multiplier = EffectiveLocked(Cheat::CoinMultiplier);
++        const int extra = cheats::ExtraPendingCoins(total, temp, delta, multiplier);
++        if (extra > 0) {
++            std::atomic_ref<int32_t> temp_ref(*reinterpret_cast<int32_t*>(data.coin_counter + 4));
++            int32_t expected = temp;
++            if (!temp_ref.compare_exchange_strong(expected, temp + extra, std::memory_order_relaxed)) {
++                data.previous_valid = false;
++                return;
++            }
++            temp += extra;
++        }
++    }
++    data.previous_total = total;
++    data.previous_temp = temp;
++    data.previous_valid = true;
++}
++
++void RestoreLocked() {
++    RuntimeData& data = Data();
++    for (ParamSlot* slot : AllSlots(data)) slot->Restore();
++    data.previous_valid = false;
++    data.supported.store(0, std::memory_order_relaxed);
++}
++
++void InitializeLocked() {
++    RuntimeData& data = Data();
++    if (data.initialized) return;
++    for (size_t i = 0; i < kCheatCount; ++i) {
++        const Cheat cheat = static_cast<Cheat>(i);
++        const char* value = Env(cheat);
++        data.saved[i] = value == nullptr ? OffValue(cheat) : ValueFromSaved(cheat, value);
++    }
++    data.initialized = true;
++    std::fprintf(stderr, "Cheats: runtime %s\n", kRuntimeId);
++}
++
++// The thread that serializes every access. It only changes when the owner has exited, which proves
++// it can no longer be inside a write.
++bool OwnsThread(RuntimeData& data, uint32_t current, std::chrono::steady_clock::time_point now) {
++    uint32_t owner = 0;
++    if (data.game_thread.compare_exchange_strong(owner, current, std::memory_order_acq_rel)) {
++        return true;
++    }
++    if (owner == current) return true;
++    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
++    if (now_ms - data.owner_checked_ms.load(std::memory_order_relaxed) < kOwnerCheckInterval.count()) return false;
++    data.owner_checked_ms.store(now_ms, std::memory_order_relaxed);
++    if (ThreadAlive(owner) || !data.game_thread.compare_exchange_strong(owner, current, std::memory_order_acq_rel)) {
++        return false;
++    }
++    return true;
++}
++
++} // namespace
++
++void Initialize() {
++    RuntimeData& data = Data();
++    std::lock_guard lock(data.mutex);
++    InitializeLocked();
++}
++
++void UseImageForTesting(uintptr_t base) {
++#if defined(_WIN32)
++    g_image_override.store(base, std::memory_order_relaxed);
++#else
++    (void) base;
++#endif
++}
++
++// Runs on one guest thread that submits GPU work. Every write is a validated, aligned scalar store
++// (or a CAS for coins) to a node resolved moments before, so other game threads never see a torn
++// value and nothing is written to an object that is not provably live.
++void GameThreadTick() {
++    RuntimeData& data = Data();
++    const auto now = std::chrono::steady_clock::now();
++    if (!OwnsThread(data, CurrentThreadId(), now)) return;
++
++    const bool pending = data.pending_apply.load(std::memory_order_relaxed) || data.stopping.load(std::memory_order_relaxed);
++    if (!pending && now < data.next_tick) return;
++    data.next_tick = now + kTickInterval;
++
++    std::lock_guard lock(data.mutex);
++    if (data.stopped) return;
++    InitializeLocked();
++    ++data.tick;
++    if (data.stopping.load(std::memory_order_relaxed)) {
++        data.stopped = true;
++        RestoreLocked();
++        return;
++    }
++    const bool refreshed = data.tick % kRefreshEveryTicks == 1 || !RootsCurrent();
++    if (refreshed) RefreshLocked();
++    const uint64_t every = AnyCheatOn() ? kApplyEveryTicks : kIdleApplyEveryTicks;
++    if (data.pending_apply.exchange(false, std::memory_order_relaxed) || refreshed || data.tick % every == 0) {
++        ApplyLocked();
++    }
++    CoinTickLocked();
++}
++
++// The host thread that shuts the bridge down does not own the game objects; the restore runs
++// on the next game tick, if there is one.
++void Shutdown() {
++    Data().stopping.store(true, std::memory_order_relaxed);
++}
++
++bool Usable(Cheat cheat) {
++    return (Data().supported.load(std::memory_order_relaxed) & Bit(cheat)) != 0;
++}
++
++int MenuValue(Cheat cheat) {
++    RuntimeData& data = Data();
++    std::lock_guard lock(data.mutex);
++    return EffectiveLocked(cheat);
++}
++
++int Change(Cheat cheat, int direction) {
++    RuntimeData& data = Data();
++    std::lock_guard lock(data.mutex);
++    InitializeLocked();
++    if (!Usable(cheat)) return EffectiveLocked(cheat);
++    const int saved = data.saved[Index(cheat)];
++    data.session.Change(cheat, saved, direction);
++    data.pending_apply.store(true, std::memory_order_relaxed);
++    const int value = EffectiveLocked(cheat);
++    return value;
++}
++
++void ResetAll() {
++    RuntimeData& data = Data();
++    std::lock_guard lock(data.mutex);
++    InitializeLocked();
++    for (size_t i = 0; i < kCheatCount; ++i) {
++        const Cheat cheat = static_cast<Cheat>(i);
++        data.session.Set(cheat, data.saved[i], OffValue(cheat));
++    }
++    data.pending_apply.store(true, std::memory_order_relaxed);
++}
++
++uint32_t SupportedMask() {
++    return Data().supported.load(std::memory_order_relaxed);
++}
++
++const char* ValueText(Cheat cheat) {
++    if (!Usable(cheat)) return kUnavailable;
++    return Label(cheat, MenuValue(cheat));
++}
++
++bool CoinCounterFound() {
++    return Data().coin_found.load(std::memory_order_relaxed);
++}
++
++uint32_t GameThread() {
++    return Data().game_thread.load(std::memory_order_relaxed);
++}
++
++bool Stopped() {
++    RuntimeData& data = Data();
++    std::lock_guard lock(data.mutex);
++    return data.stopped;
++}
++
++} // namespace astro::cheats::runtime
+diff --git a/src/hybrid/cheats/astroCheatRuntime.h b/src/hybrid/cheats/astroCheatRuntime.h
+new file mode 100644
+index 00000000..ffe5d836
+--- /dev/null
++++ b/src/hybrid/cheats/astroCheatRuntime.h
+@@ -0,0 +1,30 @@
++// The cheat state shared by the F10 menu and the runtime readers. The saved values come from
++// the launcher environment; F10 changes are session-only.
++#pragma once
++
++#include "astro_cheats.h"
++
++#include <cstdint>
++
++namespace astro::cheats::runtime {
++
++void Initialize();
++// Headless tests point the runtime at a synthetic image instead of the process executable.
++void UseImageForTesting(uintptr_t base);
++// Called by the guest's GPU submit NIDs; one submitting thread serializes every game access.
++void GameThreadTick();
++// Restores on the next game tick and stops the runtime.
++void Shutdown();
++
++bool Usable(Cheat cheat);
++int MenuValue(Cheat cheat);
++int Change(Cheat cheat, int direction);
++void ResetAll();
++uint32_t SupportedMask();
++const char* ValueText(Cheat cheat);
++
++bool CoinCounterFound();
++uint32_t GameThread();
++bool Stopped();
++
++} // namespace astro::cheats::runtime
+diff --git a/src/hybrid/cheats/astro_cheat_menu_logic.h b/src/hybrid/cheats/astro_cheat_menu_logic.h
+new file mode 100644
+index 00000000..fe1f54fe
+--- /dev/null
++++ b/src/hybrid/cheats/astro_cheat_menu_logic.h
+@@ -0,0 +1,413 @@
++// What the F10 menu does with input, and where it sits. Logic only: the menu code feeds it SDL
++// events and draws what it decides, and the headless tests drive it directly.
++#pragma once
++
++#include "astro_cheats.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <string_view>
++#include <vector>
++
++namespace astro::cheats::menu {
++
++inline constexpr size_t kRowCount = kCheatCount;
++
++constexpr bool RowUsable(size_t row, uint32_t supported) {
++    return row < kRowCount && (supported & Bit(CheatAtRow(row))) != 0;
++}
++
++constexpr int FirstUsableRow(uint32_t supported) {
++    for (size_t row = 0; row < kRowCount; ++row) {
++        if (RowUsable(row, supported)) return static_cast<int>(row);
++    }
++    return -1;
++}
++
++// The selected row of the list. Only a controller or keyboard step scrolls it into view.
++struct MenuList {
++    int selected = -1;
++    bool reveal = true;
++
++    void Open(uint32_t supported) {
++        selected = FirstUsableRow(supported);
++        reveal = true;
++    }
++
++    void Clamp(uint32_t supported) {
++        if (selected < 0 || selected >= static_cast<int>(kRowCount) ||
++            !RowUsable(static_cast<size_t>(selected), supported)) {
++            selected = FirstUsableRow(supported);
++        }
++    }
++
++    void Step(int step, uint32_t supported) {
++        Clamp(supported);
++        if (selected < 0) return;
++        const int count = static_cast<int>(kRowCount);
++        const int direction = step < 0 ? -1 : 1;
++        for (int offset = 1; offset <= count; ++offset) {
++            const int row = (selected + direction * offset + count) % count;
++            if (RowUsable(static_cast<size_t>(row), supported)) {
++                selected = row;
++                break;
++            }
++        }
++        reveal = true;
++    }
++
++    void Hover(int row, uint32_t supported) {
++        if (row >= 0 && row < static_cast<int>(kRowCount) && RowUsable(static_cast<size_t>(row), supported)) {
++            selected = row;
++        }
++    }
++};
++
++enum class PromptStyle : uint8_t { Auto, PlayStation, Xbox, Switch, Generic, Keyboard };
++
++constexpr PromptStyle ParsePreferredStyle(std::string_view prefer) {
++    if (prefer == "ps" || prefer == "ps5") return PromptStyle::PlayStation;
++    if (prefer == "xbox") return PromptStyle::Xbox;
++    if (prefer == "switch") return PromptStyle::Switch;
++    if (prefer == "generic") return PromptStyle::Generic;
++    return PromptStyle::Auto;
++}
++
++constexpr bool IsPadStyle(PromptStyle style) {
++    return style != PromptStyle::Auto && style != PromptStyle::Keyboard;
++}
++
++constexpr PromptStyle ResolvePromptStyle(PromptStyle active_pad, PromptStyle preferred) {
++    if (IsPadStyle(active_pad)) return active_pad;
++    if (preferred != PromptStyle::Auto) return preferred;
++    return PromptStyle::Keyboard;
++}
++
++constexpr const char* PromptStyleName(PromptStyle style) {
++    switch (style) {
++    case PromptStyle::PlayStation: return "PlayStation";
++    case PromptStyle::Xbox: return "Xbox";
++    case PromptStyle::Switch: return "Switch";
++    case PromptStyle::Generic: return "Generic";
++    case PromptStyle::Keyboard: return "Keyboard";
++    default: return "Auto";
++    }
++}
++
++// The printed label of a face button, as SDL_GetGamepadButtonLabel reports it.
++enum class FaceLabel : uint8_t { Unknown, A, B, X, Y, Cross, Circle };
++
++// The labels on the physical SDL_GAMEPAD_BUTTON_SOUTH (confirm) and EAST (close) buttons.
++struct PromptButtons {
++    FaceLabel confirm = FaceLabel::Unknown;
++    FaceLabel close = FaceLabel::Unknown;
++
++    constexpr bool Known() const { return confirm != FaceLabel::Unknown && close != FaceLabel::Unknown; }
++};
++
++// SDL's default face style for each family: Nintendo pads print B on SOUTH and A on EAST.
++constexpr PromptButtons FamilyButtons(PromptStyle style) {
++    switch (style) {
++    case PromptStyle::PlayStation: return {FaceLabel::Cross, FaceLabel::Circle};
++    case PromptStyle::Switch: return {FaceLabel::B, FaceLabel::A};
++    case PromptStyle::Xbox:
++    case PromptStyle::Generic: return {FaceLabel::A, FaceLabel::B};
++    default: return {};
++    }
++}
++
++// The active pad's own labels win; an explicit Preferred Controller covers the keyboard player.
++// Unknown buttons mean keyboard prompts.
++constexpr PromptButtons ResolvePromptButtons(PromptStyle active_pad, PromptButtons device, PromptStyle preferred) {
++    if (IsPadStyle(active_pad)) return device.Known() ? device : FamilyButtons(active_pad);
++    return FamilyButtons(ResolvePromptStyle(active_pad, preferred));
++}
++
++constexpr const char* FaceLabelText(FaceLabel label, bool ps_symbols) {
++    switch (label) {
++    case FaceLabel::A: return "A";
++    case FaceLabel::B: return "B";
++    case FaceLabel::X: return "X";
++    case FaceLabel::Y: return "Y";
++    case FaceLabel::Cross: return ps_symbols ? "\xC3\x97" : "Cross";
++    case FaceLabel::Circle: return ps_symbols ? "\xE2\x97\x8B" : "Circle";
++    default: return "?";
++    }
++}
++
++inline constexpr size_t kPromptLineSize = 64;
++
++inline std::array<char, kPromptLineSize> PromptActionLine(PromptButtons buttons, bool ps_symbols) {
++    std::array<char, kPromptLineSize> line{};
++    if (!buttons.Known()) {
++        std::snprintf(line.data(), line.size(), "Enter confirm   Esc / F10 close");
++    } else {
++        std::snprintf(line.data(), line.size(), "%s confirm   %s / F10 close", FaceLabelText(buttons.confirm, ps_symbols),
++                      FaceLabelText(buttons.close, ps_symbols));
++    }
++    return line;
++}
++
++enum class Command : uint8_t { None, Up, Down, Left, Right, Confirm, Close };
++enum class Input : uint8_t { Up, Down, Left, Right, Confirm, Close };
++inline constexpr size_t kInputCount = 6;
++
++constexpr Command CommandOf(Input input) {
++    switch (input) {
++    case Input::Up: return Command::Up;
++    case Input::Down: return Command::Down;
++    case Input::Left: return Command::Left;
++    case Input::Right: return Command::Right;
++    case Input::Confirm: return Command::Confirm;
++    case Input::Close: return Command::Close;
++    }
++    return Command::None;
++}
++
++inline constexpr float kStickPress = 0.55f;
++inline constexpr float kStickRelease = 0.35f;
++inline constexpr double kSelectRepeatDelay = 0.45;
++inline constexpr double kSelectRepeatInterval = 0.14;
++inline constexpr double kChangeRepeatDelay = 0.60;
++inline constexpr double kChangeRepeatInterval = 0.25;
++
++// Buttons, keys and the left stick become presses; a held direction repeats slowly (a value change
++// slower than a row change), and one physical press is exactly one command.
++class NavInput {
++public:
++    void Press(Input input, bool from_stick, double now) {
++        Source& source = from_stick ? stick_[Index(input)] : button_[Index(input)];
++        if (source.held) return;
++        const bool was_held = Held(input);
++        source.held = true;
++        if (!was_held) Begin(input, now);
++    }
++
++    void Release(Input input, bool from_stick) {
++        (from_stick ? stick_[Index(input)] : button_[Index(input)]).held = false;
++        if (!Held(input)) state_[Index(input)].down = false;
++    }
++
++    // The left stick as four digital directions with a press and a release threshold, so a stick
++    // resting near the edge does not chatter. y is positive downwards, as SDL reports it.
++    void Stick(float x, float y, double now) {
++        StickAxis(Input::Left, Input::Right, x, now);
++        StickAxis(Input::Up, Input::Down, y, now);
++    }
++
++    // Commands due at `now`: new presses first, then repeats.
++    size_t Poll(double now, std::array<Command, 8>* out) {
++        size_t count = 0;
++        for (size_t i = 0; i < kInputCount && count < out->size(); ++i) {
++            State& state = state_[i];
++            if (state.pending) {
++                state.pending = false;
++                (*out)[count++] = CommandOf(static_cast<Input>(i));
++            } else if (state.down && state.repeats && now >= state.next) {
++                state.next = now + state.interval;
++                (*out)[count++] = CommandOf(static_cast<Input>(i));
++            }
++        }
++        return count;
++    }
++
++    bool AnyHeld() const {
++        for (size_t i = 0; i < kInputCount; ++i) {
++            if (button_[i].held || stick_[i].held) return true;
++        }
++        return false;
++    }
++
++    void Clear() { *this = NavInput{}; }
++
++private:
++    struct Source {
++        bool held = false;
++    };
++    struct State {
++        bool down = false;
++        bool pending = false;
++        bool repeats = false;
++        double next = 0.0;
++        double interval = 0.0;
++    };
++
++    static constexpr size_t Index(Input input) { return static_cast<size_t>(input); }
++
++    bool Held(Input input) const { return button_[Index(input)].held || stick_[Index(input)].held; }
++
++    void Begin(Input input, double now) {
++        State& state = state_[Index(input)];
++        state.down = true;
++        state.pending = true;
++        const bool change = input == Input::Left || input == Input::Right;
++        state.repeats = change || input == Input::Up || input == Input::Down;
++        state.next = now + (change ? kChangeRepeatDelay : kSelectRepeatDelay);
++        state.interval = change ? kChangeRepeatInterval : kSelectRepeatInterval;
++    }
++
++    void StickAxis(Input negative, Input positive, float value, double now) {
++        const bool negative_held = stick_[Index(negative)].held;
++        const bool positive_held = stick_[Index(positive)].held;
++        const float threshold_negative = negative_held ? kStickRelease : kStickPress;
++        const float threshold_positive = positive_held ? kStickRelease : kStickPress;
++        const bool want_negative = value <= -threshold_negative;
++        const bool want_positive = value >= threshold_positive;
++        if (want_negative && !negative_held) Press(negative, true, now);
++        if (!want_negative && negative_held) Release(negative, true);
++        if (want_positive && !positive_held) Press(positive, true, now);
++        if (!want_positive && positive_held) Release(positive, true);
++    }
++
++    std::array<Source, kInputCount> button_{};
++    std::array<Source, kInputCount> stick_{};
++    std::array<State, kInputCount> state_{};
++};
++
++// Physical inputs the menu swallowed and has not seen released. The game gets its input back only
++// after they are, so the press that closed the menu never also reaches it.
++class HeldInputs {
++public:
++    void PadButton(uint32_t pad, int button, bool down) { Flag(pad_buttons_, Key(pad, button), down); }
++    void KeyboardKey(int scancode, bool down) { Flag(keys_, static_cast<uint64_t>(scancode), down); }
++    void MouseButton(int button, bool down) { Flag(mouse_, static_cast<uint64_t>(button), down); }
++    void PadAxis(uint32_t pad, int axis, float value) {
++        Flag(axes_, Key(pad, axis), std::fabs(value) >= kStickRelease);
++    }
++
++    bool Any() const {
++        return !pad_buttons_.empty() || !keys_.empty() || !mouse_.empty() || !axes_.empty();
++    }
++
++    void ForgetPad(uint32_t pad) {
++        const auto drop = [pad](std::vector<uint64_t>& list) {
++            list.erase(std::remove_if(list.begin(), list.end(),
++                                      [pad](uint64_t value) { return (value >> 32) == pad; }),
++                       list.end());
++        };
++        drop(pad_buttons_);
++        drop(axes_);
++    }
++
++    void Clear() {
++        pad_buttons_.clear();
++        keys_.clear();
++        mouse_.clear();
++        axes_.clear();
++    }
++
++private:
++    static uint64_t Key(uint32_t pad, int code) {
++        return (static_cast<uint64_t>(pad) << 32) | static_cast<uint32_t>(code);
++    }
++
++    static void Flag(std::vector<uint64_t>& list, uint64_t key, bool down) {
++        const auto found = std::find(list.begin(), list.end(), key);
++        if (down && found == list.end()) list.push_back(key);
++        if (!down && found != list.end()) list.erase(found);
++    }
++
++    std::vector<uint64_t> pad_buttons_;
++    std::vector<uint64_t> keys_;
++    std::vector<uint64_t> mouse_;
++    std::vector<uint64_t> axes_;
++};
++
++inline constexpr double kReleaseTimeoutSeconds = 1.0;
++
++constexpr bool InputReleased(bool anything_held, double waited_seconds) {
++    return !anything_held || waited_seconds >= kReleaseTimeoutSeconds;
++}
++
++enum class MenuState : uint8_t { Closed, Open, Closing };
++
++// Closed -> Open (F10) -> Closing (B, Escape, F10) -> Closed once everything pressed is released.
++// A lost window focus closes at once: nothing is known to be held any more.
++class Lifecycle {
++public:
++    MenuState state() const { return state_; }
++    bool Visible() const { return state_ == MenuState::Open; }
++    bool Captures() const { return state_ != MenuState::Closed; }
++
++    bool Open() {
++        if (state_ != MenuState::Closed) return false;
++        state_ = MenuState::Open;
++        return true;
++    }
++
++    bool RequestClose() {
++        if (state_ != MenuState::Open) return false;
++        state_ = MenuState::Closing;
++        since_ = -1.0;
++        return true;
++    }
++
++    bool Toggle() { return state_ == MenuState::Closed ? Open() : RequestClose(); }
++
++    // Once per frame while closing. True on the step that gives the game its input back.
++    bool Step(bool anything_held, double now) {
++        if (state_ != MenuState::Closing) return false;
++        if (since_ < 0.0) since_ = now;
++        if (!InputReleased(anything_held, now - since_)) return false;
++        state_ = MenuState::Closed;
++        return true;
++    }
++
++    bool ForceClose() {
++        if (state_ == MenuState::Closed) return false;
++        state_ = MenuState::Closed;
++        return true;
++    }
++
++private:
++    MenuState state_ = MenuState::Closed;
++    double since_ = -1.0;
++};
++
++// Placement below the performance overlay, which sits at the top right of the swapchain with its
++// own margin. `performance_bottom` is that overlay's real bottom edge, 0 when it is not drawn.
++struct Layout {
++    float scale;
++    float margin;
++    float gap;
++    float x;
++    float top;
++    float width;
++    float max_height;
++};
++
++inline constexpr float kMenuWidth = 340.0f;
++inline constexpr float kMenuMinHeight = 120.0f;
++
++constexpr float DisplayScale(float display_width, float display_height) {
++    const float fit = std::min(display_width / 1920.0f, display_height / 1080.0f);
++    return fit < 0.75f ? 0.75f : (fit > 1.5f ? 1.5f : fit);
++}
++
++constexpr Layout ComputeLayout(float display_width, float display_height, float performance_bottom) {
++    const float scale = DisplayScale(display_width, display_height);
++    const float margin = 12.0f * scale;
++    const float gap = 6.0f * scale;
++    const float min_height = kMenuMinHeight * scale;
++    float top = performance_bottom > 0.0f ? performance_bottom + gap : margin;
++    const float lowest_top = display_height - margin - min_height;
++    if (top > lowest_top) top = lowest_top > margin ? lowest_top : margin;
++    float width = kMenuWidth * scale;
++    const float room = display_width - 2.0f * margin;
++    if (width > room) width = room > 1.0f ? room : 1.0f;
++    float max_height = display_height - top - margin;
++    if (max_height < min_height) max_height = min_height;
++    return {scale, margin, gap, display_width - margin - width, top, width, max_height};
++}
++
++constexpr float ScrollToShowRow(float row_top, float row_bottom, float view_top, float view_bottom) {
++    if (row_top < view_top) return row_top - view_top;
++    if (row_bottom > view_bottom) return row_bottom - view_bottom;
++    return 0.0f;
++}
++
++} // namespace astro::cheats::menu
+diff --git a/src/hybrid/cheats/astro_cheats.h b/src/hybrid/cheats/astro_cheats.h
+new file mode 100644
+index 00000000..617159a9
+--- /dev/null
++++ b/src/hybrid/cheats/astro_cheats.h
+@@ -0,0 +1,400 @@
++// The cheat registry shared by the launcher, the F10 menu, the runtime hooks and the tests.
++// One list defines the identifiers, keys, labels, help, allowed values, defaults and build mask.
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <iterator>
++#include <span>
++#include <string_view>
++
++namespace astro::cheats {
++
++enum class Cheat : uint8_t {
++    JumpHeight,
++    InfiniteGlide,
++    InfiniteHealth,
++    MovementSpeed,
++    CoinMultiplier,
++};
++inline constexpr size_t kCheatCount = 5;
++
++constexpr size_t Index(Cheat cheat) {
++    return static_cast<size_t>(cheat);
++}
++
++constexpr uint32_t Bit(Cheat cheat) {
++    return uint32_t{1} << Index(cheat);
++}
++
++struct Choice {
++    int value;
++    const char* saved;
++    const char* label;
++};
++
++inline constexpr Choice kOffOn[] = {{0, "0", "Off"}, {1, "1", "On"}};
++inline constexpr Choice kSpeedChoices[] = {
++    {0, "0", "Off"}, {15, "1.5", "1.5x"}, {20, "2", "2x"}, {30, "3", "3x"}, {40, "4", "4x"}};
++inline constexpr Choice kJumpChoices[] = {
++    {0, "0", "Off"}, {15, "1.5", "1.5x"}, {20, "2", "2x"}, {30, "3", "3x"}, {40, "4", "4x"},
++    {60, "6", "6x"}, {100, "10", "10x"}};
++inline constexpr Choice kCoinChoices[] = {
++    {0, "0", "Off"}, {2, "2", "2x"}, {5, "5", "5x"}, {10, "10", "10x"}, {50, "50", "50x"},
++    {100, "100", "100x"}};
++
++struct CheatInfo {
++    Cheat cheat;
++    const char* key;       // launcher settings key
++    const char* label;
++    const char* help;
++    std::span<const Choice> choices;
++    const char* environment;
++};
++
++inline constexpr CheatInfo kCheats[] = {
++    {Cheat::JumpHeight, "cheatJumpHeight", "Jump Height",
++     "Jump higher. Gravity stays the same, so 2x reaches about twice the normal height.", kJumpChoices,
++     "ASTROHYBRID_CHEAT_JUMP_HEIGHT"},
++    {Cheat::InfiniteGlide, "cheatInfiniteGlide", "Infinite Glide",
++     "Keep hovering or gliding while the button is held. Releasing it still drops Astro.", kOffOn,
++     "ASTROHYBRID_CHEAT_INFINITE_GLIDE"},
++    {Cheat::InfiniteHealth, "cheatInfiniteHealth", "Invincibility",
++     "Become invulnerable to normal enemy damage.",
++     kOffOn, "ASTROHYBRID_CHEAT_INFINITE_HEALTH"},
++    {Cheat::MovementSpeed, "cheatMovementSpeed", "Movement Speed",
++     "Move faster on the ground and in the air. Vertical speed, gravity and enemies are unchanged.",
++     kSpeedChoices, "ASTROHYBRID_CHEAT_MOVEMENT_SPEED"},
++    {Cheat::CoinMultiplier, "cheatCoinMultiplier", "Coin Multiplier",
++     "Multiply coins gained from legitimate pickups. Existing balances, spending and saves are untouched.",
++     kCoinChoices, "ASTROHYBRID_CHEAT_COIN_MULTIPLIER"},
++};
++static_assert(std::size(kCheats) == kCheatCount);
++
++constexpr bool CheatsInOrder() {
++    for (size_t i = 0; i < kCheatCount; ++i) {
++        if (Index(kCheats[i].cheat) != i) return false;
++    }
++    return true;
++}
++static_assert(CheatsInOrder());
++
++// Display order in the launcher and F10 menu; internal Cheat enum values and bitmasks stay stable.
++inline constexpr std::array<Cheat, kCheatCount> kDisplayOrder = {
++    Cheat::InfiniteHealth,
++    Cheat::InfiniteGlide,
++    Cheat::JumpHeight,
++    Cheat::MovementSpeed,
++    Cheat::CoinMultiplier,
++};
++
++constexpr Cheat CheatAtRow(size_t row) {
++    return kDisplayOrder[row];
++}
++
++constexpr const CheatInfo& Info(Cheat cheat) {
++    return kCheats[Index(cheat)];
++}
++
++constexpr int OffValue(Cheat cheat) {
++    return Info(cheat).choices[0].value;
++}
++
++constexpr const char* OffSaved(Cheat cheat) {
++    return Info(cheat).choices[0].saved;
++}
++
++constexpr bool IsToggle(Cheat cheat) {
++    return Info(cheat).choices.data() == kOffOn;
++}
++
++constexpr int ChoiceIndex(Cheat cheat, int value) {
++    const std::span<const Choice> choices = Info(cheat).choices;
++    for (size_t i = 0; i < choices.size(); ++i) {
++        if (choices[i].value == value) return static_cast<int>(i);
++    }
++    return -1;
++}
++
++constexpr bool IsListed(Cheat cheat, int value) {
++    return ChoiceIndex(cheat, value) >= 0;
++}
++
++constexpr int Listed(Cheat cheat, int value) {
++    return IsListed(cheat, value) ? value : OffValue(cheat);
++}
++
++constexpr int ValueFromSaved(Cheat cheat, std::string_view saved) {
++    for (const Choice& choice : Info(cheat).choices) {
++        if (saved == choice.saved) return choice.value;
++    }
++    if (IsToggle(cheat) && (saved == "true" || saved == "on" || saved == "yes")) return 1;
++    return OffValue(cheat);
++}
++
++constexpr const char* SavedText(Cheat cheat, int value) {
++    const int index = ChoiceIndex(cheat, value);
++    return Info(cheat).choices[static_cast<size_t>(index < 0 ? 0 : index)].saved;
++}
++
++constexpr const char* Label(Cheat cheat, int value) {
++    const int index = ChoiceIndex(cheat, value);
++    return Info(cheat).choices[static_cast<size_t>(index < 0 ? 0 : index)].label;
++}
++
++constexpr bool IsOff(Cheat cheat, int value) {
++    return Listed(cheat, value) == OffValue(cheat);
++}
++
++constexpr int NextValue(Cheat cheat, int value, int direction) {
++    const std::span<const Choice> choices = Info(cheat).choices;
++    const int count = static_cast<int>(choices.size());
++    int index = ChoiceIndex(cheat, value);
++    if (index < 0) index = 0;
++    int next = index;
++    if (direction == 0) {
++        next = (index + 1) % count;
++    } else if (direction < 0) {
++        next = index > 0 ? index - 1 : 0;
++    } else {
++        next = index + 1 < count ? index + 1 : count - 1;
++    }
++    return choices[static_cast<size_t>(next)].value;
++}
++
++// What the F10 menu changed. Only a difference from the saved value is kept, so the saved
++// value is never altered and a cheat changed back follows the launcher again.
++class Session {
++public:
++    Session() { Reset(); }
++
++    int Effective(Cheat cheat, int saved) const {
++        const int changed = changed_[Index(cheat)].load(std::memory_order_relaxed);
++        return changed == kFollowsSaved ? Listed(cheat, saved) : changed;
++    }
++
++    int Change(Cheat cheat, int saved, int direction) {
++        const int next = NextValue(cheat, Effective(cheat, saved), direction);
++        changed_[Index(cheat)].store(next == Listed(cheat, saved) ? kFollowsSaved : next,
++                                     std::memory_order_relaxed);
++        return next;
++    }
++
++    bool Overridden(Cheat cheat) const {
++        return changed_[Index(cheat)].load(std::memory_order_relaxed) != kFollowsSaved;
++    }
++
++    void Set(Cheat cheat, int saved, int value) {
++        const int listed = Listed(cheat, value);
++        changed_[Index(cheat)].store(listed == Listed(cheat, saved) ? kFollowsSaved : listed,
++                                     std::memory_order_relaxed);
++    }
++
++    void Reset() {
++        for (std::atomic<int>& changed : changed_) {
++            changed.store(kFollowsSaved, std::memory_order_relaxed);
++        }
++    }
++
++private:
++    static constexpr int kFollowsSaved = -1;
++    std::array<std::atomic<int>, kCheatCount> changed_;
++};
++
++// The single gate every reader passes: Online Play, or a cheat without a verified hook on
++// this build, is Off.
++constexpr int GatedValue(Cheat cheat, int value, bool online_locked, uint32_t supported) {
++    return online_locked || (supported & Bit(cheat)) == 0 ? OffValue(cheat) : Listed(cheat, value);
++}
++
++struct BuildSupport {
++    std::string_view title;
++    std::string_view version_prefix;
++    uint32_t mask;
++};
++
++// PPSA21567 01.019.000 is the build with verified parameter blocks and the coin counter.
++// PPSA21564 01.007.000 is recognised but not verified; its cheats stay Off.
++inline constexpr BuildSupport kBuilds[] = {
++    {"PPSA21567", "01.019", (uint32_t{1} << kCheatCount) - 1u},
++    {"PPSA21564", "01.007", 0u},
++};
++
++constexpr uint32_t SupportedForBuild(std::string_view title, std::string_view version) {
++    for (const BuildSupport& build : kBuilds) {
++        if (title != build.title) continue;
++        if (version.size() < build.version_prefix.size()) return 0;
++        if (version.substr(0, build.version_prefix.size()) != build.version_prefix) return 0;
++        return build.mask;
++    }
++    return 0;
++}
++
++// A saved multiplier is stored in tenths (15 = 1.5x). Coin multipliers are stored directly.
++constexpr bool HasMultiplier(Cheat cheat) {
++    return cheat == Cheat::JumpHeight || cheat == Cheat::MovementSpeed || cheat == Cheat::CoinMultiplier;
++}
++
++constexpr float SpeedMultiplier(int value) {
++    return static_cast<float>(value) / 10.0f;
++}
++
++// Height grows with the square of the launch speed while gravity is constant.
++inline float JumpVelocityScale(int value) {
++    return std::sqrt(SpeedMultiplier(value));
++}
++
++inline int ScaleSpeed(float original, int value) {
++    if (value <= 0) return static_cast<int>(std::lround(original));
++    return static_cast<int>(std::lround(original * SpeedMultiplier(value)));
++}
++
++// A pickup raises the pending coin count (temp) while the balance (total) stays put; the game later
++// moves temp into total. Anything else that changes either counter is not a pickup.
++inline constexpr int kMaxCoinPickup = 100;
++inline constexpr int kCoinCap = 99999;
++
++constexpr bool IsCoinPickup(int previous_total, int previous_temp, int total, int temp) {
++    return total == previous_total && temp > previous_temp && temp - previous_temp <= kMaxCoinPickup;
++}
++
++// Extra pending coins for a pickup of `delta` at `multiplier`, kept so that total + temp stays within
++// the game's own cap. Returns 0 for Off, a non-pickup or a full balance.
++constexpr int ExtraPendingCoins(int total, int temp, int delta, int multiplier, int cap = kCoinCap) {
++    if (delta <= 0 || multiplier <= 1 || total < 0 || temp < 0) return 0;
++    const int64_t room = static_cast<int64_t>(cap) - total - temp;
++    if (room <= 0) return 0;
++    const int64_t wanted = static_cast<int64_t>(delta) * (multiplier - 1);
++    return static_cast<int>(wanted < room ? wanted : room);
++}
++constexpr uint32_t ParamHash(std::string_view name) {
++    uint32_t hash = 0x811c9dc5u;
++    for (const char c : name) {
++        hash ^= static_cast<uint8_t>(c);
++        hash *= 0x01000193u;
++    }
++    return hash;
++}
++
++inline constexpr uint32_t kHeroHash = ParamHash("Hero");
++inline constexpr uint32_t kMoveHash = ParamHash("Move");
++inline constexpr uint32_t kSpeedHash = ParamHash("Speed");
++inline constexpr uint32_t kBaseSpeedHash = ParamHash("BaseSpeed");
++inline constexpr uint32_t kMaxSpeedHash = ParamHash("MaxSpeed");
++inline constexpr uint32_t kJumpHash = ParamHash("Jump");
++inline constexpr uint32_t kHeightMinHash = ParamHash("HeightMin");
++inline constexpr uint32_t kHeightMaxHash = ParamHash("HeightMax");
++inline constexpr uint32_t kMaxSpeedYHash = ParamHash("MaxSpeedY");
++inline constexpr uint32_t kHoverHash = ParamHash("Hover");
++inline constexpr uint32_t kMaxDurationHash = ParamHash("MaxDuration");
++inline constexpr uint32_t kContinuousHash = ParamHash("Continuous");
++inline constexpr uint32_t kDebugHash = ParamHash("Debug");
++inline constexpr uint32_t kInvincibleHash = ParamHash("Invincible");
++
++// Code of PPSA21567 01.019.000 (PE image base 0x3f0000) that must be present before any global
++// is read: the stores/loads of the parameter roots, the coin counter access and the param getter.
++struct ImageBytes {
++    const char* name;
++    uint32_t rva;
++    std::span<const uint8_t> bytes;
++    uint32_t global_rva;  // RIP-relative target of the 7-byte instruction, 0 when none
++};
++
++inline constexpr uint8_t kStoreR14[] = {0x4c, 0x89, 0x35};
++inline constexpr uint8_t kStoreRbx[] = {0x48, 0x89, 0x1d};
++inline constexpr uint8_t kLoadRax[] = {0x48, 0x8b, 0x05};
++inline constexpr uint8_t kCoinCounterLoad[] = {0x48, 0x8b, 0x80, 0x28, 0x01, 0x00, 0x00};
++inline constexpr uint8_t kStoreCoins[] = {0x89, 0xf2, 0x8b, 0x77, 0x04, 0x89, 0xf0, 0x29, 0xd0, 0x7d, 0x0e};
++inline constexpr uint8_t kParamGetter[] = {
++    0xf6, 0x40, 0x25, 0x01, 0x75, 0x35, 0x48, 0x8b, 0x48, 0x08, 0x48, 0x85, 0xc9, 0x74, 0x2c, 0x80,
++    0x79, 0x22, 0x01, 0x75, 0x26, 0x48, 0x8b, 0x49, 0x28, 0x48, 0x85, 0xc9, 0x74, 0x1d, 0x48, 0x8b,
++    0x59, 0x30, 0x48, 0x85, 0xdb, 0x74, 0x14, 0x8b, 0x48, 0x18, 0x0f, 0x1f, 0x00, 0x39, 0x4b, 0x18,
++    0x74, 0x18, 0x48, 0x8b, 0x5b, 0x10, 0x48, 0x85, 0xdb, 0x75, 0xf2, 0x48, 0x89, 0xc3, 0xc5, 0xfa,
++    0x10, 0x43, 0x28};
++
++inline constexpr uint8_t kStoreMember50[] = {0x4c, 0x89, 0x73, 0x50};
++inline constexpr uint8_t kStoreMember60[] = {0x4c, 0x89, 0x73, 0x60};
++inline constexpr uint8_t kStoreMember70[] = {0x4c, 0x89, 0x73, 0x70};
++inline constexpr uint8_t kStoreMember78[] = {0x4c, 0x89, 0x73, 0x78};
++inline constexpr uint8_t kStoreMember80[] = {0x4c, 0x89, 0xb3, 0x80, 0x00, 0x00, 0x00};
++inline constexpr uint8_t kFloatNodeKind[] = {0xb9, 0x08, 0x00, 0x00, 0x00, 0x41, 0xb8, 0x08, 0x00, 0x00, 0x00};
++inline constexpr uint8_t kBoolNodeKind[] = {0xb9, 0x04, 0x00, 0x00, 0x00, 0x41, 0xb8, 0x08, 0x00, 0x00, 0x00};
++inline constexpr uint8_t kHoverDurationGetter[] = {0x48, 0x8b, 0x05, 0x4c, 0xd7, 0x0f, 0x09, 0x48, 0x8b, 0x40, 0x70};
++inline constexpr uint8_t kHoverContinuousGetter[] = {0x48, 0x8b, 0x05, 0x5c, 0xd6, 0x0f, 0x09, 0x48, 0x8b, 0x40, 0x50};
++inline constexpr uint8_t kSpeedBaseGetter[] = {0x48, 0x8b, 0x05, 0x0c, 0xdc, 0xf1, 0x0a, 0x48, 0x8b, 0x40, 0x50, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kSpeedMaxGetter[] = {0x48, 0x8b, 0x05, 0x5c, 0x4c, 0x1b, 0x09, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kJumpHeightMinGetter[] = {0x48, 0x8b, 0x05, 0x2c, 0x24, 0xe1, 0x0a, 0x48, 0x8b, 0x40, 0x60, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kJumpHeightMaxGetter[] = {0x48, 0x8b, 0x05, 0x3c, 0x23, 0xe1, 0x0a, 0x48, 0x8b, 0x40, 0x70, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kJumpMaxSpeedYGetter[] = {0x48, 0x8b, 0x05, 0x9c, 0xf1, 0x11, 0x09, 0x48, 0x8b, 0x80, 0x80, 0x00, 0x00, 0x00, 0xf6};
++inline constexpr uint8_t kInvincibleChain[] = {0x48, 0x8b, 0x80, 0x08, 0x31, 0x00, 0x00, 0x48, 0x8b, 0x80, 0x80, 0x02, 0x00, 0x00, 0xf6, 0x40, 0x25, 0x01};
++inline constexpr uint8_t kGameFnv1a[] = {0xb8, 0xc5, 0x9d, 0x1c, 0x81, 0x48, 0x85, 0xf6, 0x74, 0x1a, 0x31, 0xc9, 0x0f, 0x1f, 0x40, 0x00, 0x0f, 0xb6, 0x14, 0x0f, 0x48, 0xff, 0xc1, 0x31, 0xc2, 0x69, 0xc2, 0x93, 0x01, 0x00, 0x01, 0x48, 0x39, 0xce, 0x75, 0xec, 0xc3};
++inline constexpr uint8_t kNodeIdAndHash[] = {0x89, 0x43, 0x18, 0xe8, 0xde, 0x0d, 0xd8, 0xff, 0x89, 0x43, 0x1c, 0x5b, 0x41, 0x5c};
++inline constexpr uint8_t kNodeKindStore[] = {0x88, 0x4f, 0x22, 0x44, 0x88, 0x47, 0x23, 0xc6, 0x47, 0x24, 0x00, 0x80};
++inline constexpr uint32_t kHeroRva = 0x0f2a8488u;
++inline constexpr uint32_t kHeroMoveRva = 0x0f2a85e8u;
++inline constexpr uint32_t kHeroSpeedRva = 0x0f2a8628u;
++inline constexpr uint32_t kHeroJumpRva = 0x0f2a8828u;
++inline constexpr uint32_t kHoverRva = 0x0f2a8918u;
++inline constexpr uint32_t kGameManagerRva = 0x0f363078u;
++inline constexpr uint32_t kImageSize = 0x107b3000u;
++
++inline constexpr ImageBytes kImageChecks[] = {
++    {"Hero global store", 0x01d14e26u, kStoreRbx, kHeroRva},
++    {"Hero Move global store", 0x01d233b6u, kStoreR14, kHeroMoveRva},
++    {"Hero Speed global store", 0x01d35230u, kStoreR14, kHeroSpeedRva},
++    {"Hero Jump global store", 0x01d233f7u, kStoreR14, kHeroJumpRva},
++    {"Hover global store", 0x04629fe1u, kStoreR14, kHoverRva},
++    {"GameManager global load", 0x05d15facu, kLoadRax, kGameManagerRva},
++    {"CoinCounter manager offset", 0x05d15fb3u, kCoinCounterLoad, 0},
++    {"CoinCounter StoreCoins", 0x05971c30u, kStoreCoins, 0},
++    {"Param getter", 0x0660d8b3u, kParamGetter, 0},
++    {"Game hash is FNV-1a 32", 0x00010140u, kGameFnv1a, 0},
++    {"Node id at +0x18, hash at +0x1c", 0x0028f35au, kNodeIdAndHash, 0},
++    {"Node kind at +0x22", 0x0028f22fu, kNodeKindStore, 0},
++    {"Speed.BaseSpeed member", 0x01d36bbau, kStoreMember50, 0},
++    {"Speed.MaxSpeed member", 0x01d36c39u, kStoreMember60, 0},
++    {"Jump.HeightMin member", 0x01d43d99u, kStoreMember60, 0},
++    {"Jump.HeightMax member", 0x01d43e14u, kStoreMember70, 0},
++    {"Jump.MaxSpeedY member", 0x01d43e8fu, kStoreMember80, 0},
++    {"Hover.Continuous member", 0x01d48ebau, kStoreMember50, 0},
++    {"Hover.MaxDuration member", 0x01d48fb0u, kStoreMember70, 0},
++    {"Debug.Invincible member", 0x01d24bd2u, kStoreMember78, 0},
++    {"Speed.BaseSpeed float node", 0x01d36b83u, kFloatNodeKind, 0},
++    {"Jump.HeightMin float node", 0x01d43d62u, kFloatNodeKind, 0},
++    {"Hover.Continuous bool node", 0x01d48e92u, kBoolNodeKind, 0},
++    {"Debug.Invincible bool node", 0x01d24bb5u, kBoolNodeKind, 0},
++    {"Hover.MaxDuration getter", 0x061ab1c5u, kHoverDurationGetter, 0},
++    {"Hover.Continuous getter", 0x061ab2b5u, kHoverContinuousGetter, 0},
++    {"Speed.BaseSpeed getter", 0x0438aa15u, kSpeedBaseGetter, 0},
++    {"Speed.MaxSpeed getter", 0x060f39c5u, kSpeedMaxGetter, 0},
++    {"Jump.HeightMin getter", 0x044963f5u, kJumpHeightMinGetter, 0},
++    {"Jump.HeightMax getter", 0x044964e5u, kJumpHeightMaxGetter, 0},
++    {"Jump.MaxSpeedY getter", 0x06189685u, kJumpMaxSpeedYGetter, 0},
++    {"IsInvincible slot chain", 0x04d4fbf4u, kInvincibleChain, 0},
++};
++
++// Checks one entry against image bytes; `code` holds at least bytes.size() (7 for a global).
++constexpr bool ImageBytesMatch(const ImageBytes& check, const uint8_t* code, size_t size) {
++    const size_t needed = check.global_rva != 0 ? 7 : check.bytes.size();
++    if (code == nullptr || size < needed) return false;
++    for (size_t i = 0; i < check.bytes.size(); ++i) {
++        if (code[i] != check.bytes[i]) return false;
++    }
++    if (check.global_rva == 0) return true;
++    const int32_t displacement = static_cast<int32_t>(
++        static_cast<uint32_t>(code[3]) | (static_cast<uint32_t>(code[4]) << 8) |
++        (static_cast<uint32_t>(code[5]) << 16) | (static_cast<uint32_t>(code[6]) << 24));
++    return static_cast<int64_t>(check.rva) + 7 + displacement == static_cast<int64_t>(check.global_rva);
++}
++
++inline constexpr char kRuntimeId[] = "AstroHybridCheatRuntime/3";
++inline constexpr char kMenuTitle[] = "CHEATS";
++inline constexpr char kMenuNote[] = "Not saved to the launcher";
++inline constexpr char kMenuHelp[] = "Changes apply only to this session. F10 closes.";
++inline constexpr char kUnavailable[] = "Unavailable";
++
++} // namespace astro::cheats
+diff --git a/src/hybrid/cheats/astro_param_tree.h b/src/hybrid/cheats/astro_param_tree.h
+new file mode 100644
+index 00000000..475f4b3b
+--- /dev/null
++++ b/src/hybrid/cheats/astro_param_tree.h
+@@ -0,0 +1,243 @@
++// Safe reads and walks over the game's parameter tree. The runtime and the headless tests share this
++// code; no OS calls live here.
++#pragma once
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace astro::cheats {
++
++struct ParamMemory {
++    void* user = nullptr;
++    bool (*readable)(void*, uintptr_t, size_t) = nullptr;
++    bool (*writable)(void*, uintptr_t, size_t) = nullptr;
++    bool (*read)(void*, uintptr_t, void*, size_t) = nullptr;
++    bool (*write)(void*, uintptr_t, const void*, size_t) = nullptr;
++};
++
++enum class ParamKind : uint8_t { Group = 1, Bool = 4, Float = 8 };
++
++// Node layout of PPSA21567 01.019.000. Only a group owns the child list at +0x30/+0x38; a float
++// node keeps its value, limits and step there instead, and a bool node is only 0x28 bytes long.
++inline constexpr size_t kParamParent = 0x08;
++inline constexpr size_t kParamNext = 0x10;
++inline constexpr size_t kParamId = 0x18;
++inline constexpr size_t kParamHash = 0x1c;
++inline constexpr size_t kParamKind = 0x22;
++inline constexpr size_t kParamFlags = 0x25;
++inline constexpr size_t kParamBoolValue = 0x26;
++inline constexpr size_t kParamValue = 0x28;
++inline constexpr size_t kParamOverrideGroup = 0x28;
++inline constexpr size_t kParamFirstChild = 0x30;
++inline constexpr size_t kParamLastChild = 0x38;
++inline constexpr size_t kParamMinNodeSize = 0x28;
++inline constexpr uint8_t kParamPinned = 0x01;
++inline constexpr int kParamMaxDepth = 8;
++inline constexpr int kParamMaxVisits = 4096;
++
++struct ParamHeader {
++    uint32_t hash = 0;
++    uint8_t kind = 0;
++    uintptr_t parent = 0;
++    uintptr_t next = 0;
++    uintptr_t first = 0;
++    uintptr_t last = 0;
++};
++
++template <typename T>
++inline bool ReadParamField(const ParamMemory& memory, uintptr_t address, T* value) {
++    if (memory.read == nullptr || memory.readable == nullptr || address == 0) return false;
++    return memory.readable(memory.user, address, sizeof(T)) &&
++           memory.read(memory.user, address, value, sizeof(T));
++}
++
++inline bool ValidNodePointer(const ParamMemory& memory, uintptr_t pointer) {
++    if (pointer == 0) return true;
++    if ((pointer & 7u) != 0 || memory.readable == nullptr) return false;
++    return memory.readable(memory.user, pointer, kParamMinNodeSize);
++}
++
++// Reads the fields every node has; the child list only of a group.
++inline bool ReadParamHeader(const ParamMemory& memory, uintptr_t address, ParamHeader* header) {
++    if (address == 0 || (address & 7u) != 0 || header == nullptr) return false;
++    ParamHeader result;
++    if (!ReadParamField(memory, address + kParamParent, &result.parent) ||
++        !ReadParamField(memory, address + kParamNext, &result.next) ||
++        !ReadParamField(memory, address + kParamHash, &result.hash) ||
++        !ReadParamField(memory, address + kParamKind, &result.kind)) {
++        return false;
++    }
++    if (!ValidNodePointer(memory, result.parent) || !ValidNodePointer(memory, result.next)) return false;
++    if (result.kind == static_cast<uint8_t>(ParamKind::Group)) {
++        if (!ReadParamField(memory, address + kParamFirstChild, &result.first) ||
++            !ReadParamField(memory, address + kParamLastChild, &result.last) ||
++            !ValidNodePointer(memory, result.first) || !ValidNodePointer(memory, result.last)) {
++            return false;
++        }
++    }
++    *header = result;
++    return true;
++}
++
++inline bool ValidParamHeader(const ParamMemory& memory, uintptr_t address, ParamHeader* header) {
++    return ReadParamHeader(memory, address, header);
++}
++
++inline bool IsGroup(const ParamHeader& header) {
++    return header.kind == static_cast<uint8_t>(ParamKind::Group);
++}
++
++struct ParamWalk {
++    const ParamMemory& memory;
++    int visits = 0;
++
++    bool Find(uintptr_t root, uint32_t wanted, uintptr_t* found) {
++        if (found == nullptr) return false;
++        *found = 0;
++        return Visit(root, wanted, found, 0);
++    }
++
++    bool FindChild(uintptr_t root, uint32_t parent, uint32_t child, uintptr_t* found) {
++        if (found == nullptr) return false;
++        *found = 0;
++        return VisitPair(root, parent, child, found, 0);
++    }
++
++private:
++    bool Visit(uintptr_t address, uint32_t wanted, uintptr_t* found, int depth) {
++        if (address == 0 || depth > kParamMaxDepth || visits++ >= kParamMaxVisits) return false;
++        ParamHeader header;
++        if (!ReadParamHeader(memory, address, &header)) return false;
++        if (header.hash == wanted) {
++            *found = address;
++            return true;
++        }
++        return IsGroup(header) && VisitChildren(address, header, wanted, found, depth);
++    }
++
++    bool VisitChildren(uintptr_t group, const ParamHeader& header, uint32_t wanted, uintptr_t* found,
++                       int depth) {
++        uintptr_t child = header.first;
++        for (int i = 0; child != 0 && i < kParamMaxVisits; ++i) {
++            ParamHeader child_header;
++            if (!ReadParamHeader(memory, child, &child_header) || child_header.parent != group) return false;
++            if (Visit(child, wanted, found, depth + 1)) return true;
++            if (child_header.next == child) return false;
++            child = child_header.next;
++        }
++        return false;
++    }
++
++    bool VisitPair(uintptr_t address, uint32_t parent, uint32_t child, uintptr_t* found, int depth) {
++        if (address == 0 || depth > kParamMaxDepth || visits++ >= kParamMaxVisits) return false;
++        ParamHeader header;
++        if (!ReadParamHeader(memory, address, &header) || !IsGroup(header)) return false;
++        if (header.hash == parent) {
++            ParamWalk nested{memory};
++            if (nested.Find(address, child, found) && *found != address) return true;
++        }
++        uintptr_t next = header.first;
++        for (int i = 0; next != 0 && i < kParamMaxVisits; ++i) {
++            ParamHeader child_header;
++            if (!ReadParamHeader(memory, next, &child_header) || child_header.parent != address) return false;
++            if (IsGroup(child_header) && VisitPair(next, parent, child, found, depth + 1)) return true;
++            if (child_header.next == next) return false;
++            next = child_header.next;
++        }
++        return false;
++    }
++};
++
++// The node whose value the game's inlined getter reads: an unpinned node under a group that
++// carries an override list yields the override child with the same id and kind
++// (PPSA21567 01.019.000, float getter 0x69fd8b3, bool getter 0x513fc02).
++inline uintptr_t EffectiveParamNode(const ParamMemory& memory, uintptr_t node) {
++    if (node == 0 || (node & 7u) != 0) return 0;
++    uint8_t flags = 0;
++    if (!ReadParamField(memory, node + kParamFlags, &flags)) return 0;
++    if ((flags & kParamPinned) != 0) return node;
++    uintptr_t parent = 0;
++    uint8_t parent_kind = 0;
++    if (!ReadParamField(memory, node + kParamParent, &parent) || parent == 0 || (parent & 7u) != 0 ||
++        !ReadParamField(memory, parent + kParamKind, &parent_kind) ||
++        parent_kind != static_cast<uint8_t>(ParamKind::Group)) {
++        return node;
++    }
++    uintptr_t group = 0;
++    if (!ReadParamField(memory, parent + kParamOverrideGroup, &group) || group == 0 || (group & 7u) != 0) {
++        return node;
++    }
++    uint32_t id = 0;
++    uint8_t kind = 0;
++    uintptr_t child = 0;
++    if (!ReadParamField(memory, node + kParamId, &id) || !ReadParamField(memory, node + kParamKind, &kind) ||
++        !ReadParamField(memory, group + kParamFirstChild, &child)) {
++        return 0;
++    }
++    for (int i = 0; child != 0 && i < kParamMaxVisits; ++i) {
++        if ((child & 7u) != 0) return 0;
++        uint32_t child_id = 0;
++        if (!ReadParamField(memory, child + kParamId, &child_id)) return 0;
++        if (child_id == id) {
++            uint8_t child_kind = 0;
++            if (!ReadParamField(memory, child + kParamKind, &child_kind)) return 0;
++            return child_kind == kind ? child : node;
++        }
++        if (!ReadParamField(memory, child + kParamNext, &child)) return 0;
++    }
++    return node;
++}
++
++// Values are read and written as whole aligned scalars while other game threads read them.
++inline bool ReadParamFloat(const ParamMemory& memory, uintptr_t address, float* value) {
++    if (value == nullptr || memory.read == nullptr) return false;
++    const uintptr_t target = address + kParamValue;
++    if (memory.readable != nullptr && memory.user == nullptr) {
++        if ((target & 3u) != 0 || !memory.readable(memory.user, target, sizeof(float))) return false;
++        *value = std::atomic_ref<float>(*reinterpret_cast<float*>(target)).load(std::memory_order_relaxed);
++        return true;
++    }
++    return memory.read(memory.user, target, value, sizeof(float));
++}
++
++inline bool WriteParamFloat(const ParamMemory& memory, uintptr_t address, float value) {
++    if (memory.write == nullptr) return false;
++    const uintptr_t target = address + kParamValue;
++    if (memory.writable != nullptr && memory.user == nullptr) {
++        if ((target & 3u) != 0 || !memory.writable(memory.user, target, sizeof(float))) return false;
++        std::atomic_ref<float>(*reinterpret_cast<float*>(target)).store(value, std::memory_order_relaxed);
++        return true;
++    }
++    return memory.write(memory.user, target, &value, sizeof(float));
++}
++
++inline bool ReadParamBool(const ParamMemory& memory, uintptr_t address, int32_t* value) {
++    if (value == nullptr || memory.read == nullptr) return false;
++    const uintptr_t target = address + kParamBoolValue;
++    uint8_t byte = 0;
++    if (memory.readable != nullptr && memory.user == nullptr) {
++        if (!memory.readable(memory.user, target, sizeof(uint8_t))) return false;
++        byte = std::atomic_ref<uint8_t>(*reinterpret_cast<uint8_t*>(target)).load(std::memory_order_relaxed);
++    } else if (!memory.read(memory.user, target, &byte, sizeof(byte))) {
++        return false;
++    }
++    if (byte > 1) return false;
++    *value = byte;
++    return true;
++}
++
++inline bool WriteParamBool(const ParamMemory& memory, uintptr_t address, int32_t value) {
++    if (memory.write == nullptr || (value != 0 && value != 1)) return false;
++    const uintptr_t target = address + kParamBoolValue;
++    const uint8_t byte = static_cast<uint8_t>(value);
++    if (memory.writable != nullptr && memory.user == nullptr) {
++        if (!memory.writable(memory.user, target, sizeof(uint8_t))) return false;
++        std::atomic_ref<uint8_t>(*reinterpret_cast<uint8_t*>(target)).store(byte, std::memory_order_relaxed);
++        return true;
++    }
++    return memory.write(memory.user, target, &byte, sizeof(byte));
++}
++
++} // namespace astro::cheats
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 5d9aa65f..b98113e7 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -12,6 +12,7 @@
+ 
+ #define KYTY_GPU_BUILDING_DLL
+ #include "graphics/host_gpu/renderer/dlss.h"
++#include "hybrid/cheats/astroCheatRuntime.h"
+ #include "hybrid/kytyGpuApi.h"
+ 
+ #include "common/abi.h"
+@@ -436,7 +437,24 @@ int KYTY_SYSV_ABI BridgeVideoOutAddFlipEvent(int64_t equeue, int handle, void* u
+ 	return added;
+ }
+ 
++int KYTY_SYSV_ABI BridgeAgcDriverSubmitDcb(const Libs::Graphics::Gen5Driver::Packet* packet) {
++	astro::cheats::runtime::GameThreadTick();
++	return Libs::Graphics::Gen5Driver::AgcDriverSubmitDcb(packet);
++}
++
++int KYTY_SYSV_ABI BridgeAgcDriverSubmitAcb(uint32_t queue,
++                                           const Libs::Graphics::Gen5Driver::Packet* packet) {
++	astro::cheats::runtime::GameThreadTick();
++	return Libs::Graphics::Gen5Driver::AgcDriverSubmitAcb(queue, packet);
++}
++
+ void* BridgeFunction(const char* name) {
++	if (std::strcmp(name, "BridgeAgcDriverSubmitDcb") == 0) {
++		return reinterpret_cast<void*>(&BridgeAgcDriverSubmitDcb);
++	}
++	if (std::strcmp(name, "BridgeAgcDriverSubmitAcb") == 0) {
++		return reinterpret_cast<void*>(&BridgeAgcDriverSubmitAcb);
++	}
+ 	if (std::strcmp(name, "BridgeAgcDriverAddEqEvent") == 0) {
+ 		return reinterpret_cast<void*>(&BridgeAgcDriverAddEqEvent);
+ 	}
+@@ -743,6 +761,7 @@ void ClosePadAudioStreams() {
+ }
+ 
+ void ApiShutdown() {
++	astro::cheats::runtime::Shutdown();
+ 	std::lock_guard lock(g_lifecycle);
+ 	g_shutdown_requested.store(true, std::memory_order_release);
+ 	ClosePadAudioStreams();
+@@ -787,6 +806,7 @@ int ApiSubmitDcb(const KytyGpuPacket* packet) {
+ 	if (g_state.load() != State::Graphics) {
+ 		return KYTY_GPU_E_STATE;
+ 	}
++	astro::cheats::runtime::GameThreadTick();
+ 	return Libs::Graphics::Gen5Driver::AgcDriverSubmitDcb(
+ 	    reinterpret_cast<const Libs::Graphics::Gen5Driver::Packet*>(packet));
+ }
+@@ -795,6 +815,7 @@ int ApiSubmitAcb(uint32_t queue, const KytyGpuPacket* packet) {
+ 	if (g_state.load() != State::Graphics) {
+ 		return KYTY_GPU_E_STATE;
+ 	}
++	astro::cheats::runtime::GameThreadTick();
+ 	return Libs::Graphics::Gen5Driver::AgcDriverSubmitAcb(
+ 	    queue, reinterpret_cast<const Libs::Graphics::Gen5Driver::Packet*>(packet));
+ }
+diff --git a/src/hybrid/kytyGpuNids.inc b/src/hybrid/kytyGpuNids.inc
+index dfb5ab2b..53cf2a96 100644
+--- a/src/hybrid/kytyGpuNids.inc
++++ b/src/hybrid/kytyGpuNids.inc
+@@ -65,12 +65,12 @@ KYTY_GPU_NID(62, "vuSXe69VILM", "libSceAgc.prx", "AgcDcbGetLodStats", KYTY_GPU_B
+ KYTY_GPU_NID(63, "wRbq6ZjNop4", "libSceAgc.prx", "AgcGetRegisterDefaults2Internal", KYTY_GPU_BINDING_KYTY)
+ KYTY_GPU_NID(64, "wr23dPKyWc0", "libSceAgc.prx", "AgcCbReleaseMem", KYTY_GPU_BINDING_KYTY)
+ KYTY_GPU_NID(65, "z2duB-hHQSM", "libSceAgc.prx", "AgcSetShRegIndirectPatchAddRegisters", KYTY_GPU_BINDING_KYTY)
+-KYTY_GPU_NID(66, "AhGvpITrf4M", "libSceAgcDriver.prx", "AgcDriverSubmitDcb", KYTY_GPU_BINDING_KYTY_VERIFIED)
++KYTY_GPU_NID(66, "AhGvpITrf4M", "libSceAgcDriver.prx", "BridgeAgcDriverSubmitDcb", KYTY_GPU_BINDING_BRIDGE)
+ KYTY_GPU_NID(67, "DL2RXaXOy88", "libSceAgcDriver.prx", "BridgeAgcDriverDeleteEqEvent", KYTY_GPU_BINDING_BRIDGE)
+-KYTY_GPU_NID(68, "UglJIZjGssM", "libSceAgcDriver.prx", "AgcDriverSubmitDcb", KYTY_GPU_BINDING_KYTY_VERIFIED)
++KYTY_GPU_NID(68, "UglJIZjGssM", "libSceAgcDriver.prx", "BridgeAgcDriverSubmitDcb", KYTY_GPU_BINDING_BRIDGE)
+ KYTY_GPU_NID(69, "W5z4eZrjEas", "libSceAgcDriver.prx", "AgcDriverRegisterResource", KYTY_GPU_BINDING_KYTY_VERIFIED)
+ KYTY_GPU_NID(70, "X-Nm5KLREeg", "libSceAgcDriver.prx", "AgcDriverRegisterOwner", KYTY_GPU_BINDING_KYTY_VERIFIED)
+-KYTY_GPU_NID(71, "gSRnr79F8tQ", "libSceAgcDriver.prx", "AgcDriverSubmitAcb", KYTY_GPU_BINDING_KYTY_VERIFIED)
++KYTY_GPU_NID(71, "gSRnr79F8tQ", "libSceAgcDriver.prx", "BridgeAgcDriverSubmitAcb", KYTY_GPU_BINDING_BRIDGE)
+ KYTY_GPU_NID(72, "w2rJhmD+dsE", "libSceAgcDriver.prx", "BridgeAgcDriverAddEqEvent", KYTY_GPU_BINDING_BRIDGE)
+ KYTY_GPU_NID(73, "1FZBKy8HeNU", "libSceVideoOut.prx", "VideoOutGetVblankStatus", KYTY_GPU_BINDING_KYTY)
+ KYTY_GPU_NID(74, "DYhhWbJSeRg", "libSceVideoOut.prx", "VideoOutColorSettingsSetGamma", KYTY_GPU_BINDING_KYTY)
+diff --git a/tools/hybrid/build_kyty_gpu.py b/tools/hybrid/build_kyty_gpu.py
+index 39fad630..19e8afb4 100644
+--- a/tools/hybrid/build_kyty_gpu.py
++++ b/tools/hybrid/build_kyty_gpu.py
+@@ -8,13 +8,16 @@ build directory is only read. Runs inside the Visual Studio x64 environment (vcv
+ Usage: python tools/hybrid/build_kyty_gpu.py <kyty build dir> <out dir>
+ """
+ 
++import os
+ import pathlib
+ import re
+ import subprocess
+ import sys
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+-VCVARS = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
++VCVARS = os.environ.get(
++    "VCVARS64", r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
++)
+ # Kyty core sources the hybrid branch changes: compiled here with kyty_emulator's flags, their
+ # objects replace the emulator's in the link (the emulator build directory stays as it is).
+ HYBRID_SOURCES = (

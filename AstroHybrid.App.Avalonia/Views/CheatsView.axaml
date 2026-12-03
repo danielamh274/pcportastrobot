@@ -1,0 +1,38 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="AstroHybrid.App.Avalonia.Views.CheatsView">
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="0,0,0,20" Spacing="16">
+
+      <Border Classes="card">
+        <StackPanel>
+          <TextBlock Text="Cheats" Classes="section" />
+          <TextBlock Classes="body" TextWrapping="Wrap" Margin="0,10,0,0"
+                     Text="Optional gameplay modifiers for offline and local play. All cheats start Off." />
+          <Border CornerRadius="8" Padding="12,10" Margin="0,14,0,0"
+                  Background="#141F6FFF" BorderBrush="#331F6FFF" BorderThickness="1">
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+              <TextBlock Grid.Column="0" Text="F10" FontWeight="SemiBold"
+                         Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Top" />
+              <TextBlock Grid.Column="1" Classes="body" TextWrapping="Wrap"
+                         Text="Press F10 in-game to change cheats during gameplay. The menu applies changes immediately and only for this session; the next launch uses the values saved here." />
+            </Grid>
+          </Border>
+          <TextBlock x:Name="BuildText" Classes="muted" Margin="0,10,0,0" TextWrapping="Wrap" />
+        </StackPanel>
+      </Border>
+
+      <Border Classes="card">
+        <StackPanel Spacing="14">
+          <StackPanel x:Name="RowsPanel" Spacing="16" />
+          <Separator Background="{DynamicResource BorderBrush}" />
+          <Button x:Name="ResetButton" Theme="{StaticResource SecondaryButton}"
+                  Content="Reset All Cheats" HorizontalAlignment="Left" Click="ResetAll" />
+          <TextBlock Classes="muted" TextWrapping="Wrap"
+                     Text="Invincibility does not replace scripted deaths, falls or manual level restarts. Coin Multiplier only affects coins gained from legitimate pickups." />
+        </StackPanel>
+      </Border>
+
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

@@ -8,7 +8,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using AstroHybrid.App.Services;
+using AstroHybrid.App.Models;
 
 namespace AstroHybrid.App.Avalonia.Services;
 
@@ -54,6 +54,22 @@ public sealed class AppSettings
     public bool ShaderCache { get; set; } = true;
     public bool DrawPrep { get; set; } = true;
     public bool SkipIntro { get; set; }
+
+    // Gameplay cheats. Missing keys in an older settings file read as Off.
+    public int CheatJumpHeight { get; set; }
+    public int CheatInfiniteGlide { get; set; }
+    public int CheatInfiniteHealth { get; set; }
+    public int CheatMovementSpeed { get; set; }
+    public int CheatCoinMultiplier { get; set; }
+
+    public void NormalizeCheats()
+    {
+        CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
+        CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);
+        CheatInfiniteHealth = CheatCatalog.Sanitize(CheatId.InfiniteHealth, CheatInfiniteHealth);
+        CheatMovementSpeed = CheatCatalog.Sanitize(CheatId.MovementSpeed, CheatMovementSpeed);
+        CheatCoinMultiplier = CheatCatalog.Sanitize(CheatId.CoinMultiplier, CheatCoinMultiplier);
+    }
 }
 
 public sealed class AppSettingsStore
@@ -68,7 +84,9 @@ public sealed class AppSettingsStore
         {
             if (File.Exists(ConfigFile))
             {
-                return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(ConfigFile)) ?? new AppSettings();
+                var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(ConfigFile)) ?? new AppSettings();
+                settings.NormalizeCheats();
+                return settings;
             }
         }
         catch
@@ -81,6 +99,7 @@ public sealed class AppSettingsStore
 
     public void Save(AppSettings settings)
     {
+        settings.NormalizeCheats();
         Directory.CreateDirectory(ConfigDirectory);
         File.WriteAllText(ConfigFile, JsonSerializer.Serialize(settings,
             new JsonSerializerOptions { WriteIndented = true }));
@@ -160,6 +179,26 @@ public sealed class Backend
         File.Exists(Path.Combine(HybridDirectory, "AstroBot")) &&
         File.Exists(Path.Combine(HybridDirectory, "libs", "kyty_gpu.so")) &&
         File.Exists(Path.Combine(HybridDirectory, "libs", "libAstroHybridHost.prx"));
+
+    /// <summary>Build recorded by the last setup, or (null, null) before setup.</summary>
+    public (string? TitleId, string? Version) GameBuild()
+    {
+        try
+        {
+            var path = Path.Combine(HybridDirectory, "astrohybrid-game.json");
+            if (!File.Exists(path)) return (null, null);
+            using var document = JsonDocument.Parse(File.ReadAllText(path));
+            string? Get(string name) =>
+                document.RootElement.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()
+                    : null;
+            return (Get("TitleId"), Get("Version"));
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
 
     /// <summary>True when Tools/fsr4/build.sh staged the FidelityFX provider.</summary>
     public bool Fsr4ProviderReady => Directory.Exists(Path.Combine(HybridDirectory, "fsr4"));
@@ -293,6 +332,35 @@ public sealed class Backend
             arguments.Add("ASTROHYBRID_OVERLAY");
             arguments.Add(settings.OverlayMode);
         }
+        settings.NormalizeCheats();
+        var build = GameBuild();
+        if (!string.IsNullOrWhiteSpace(build.TitleId))
+        {
+            arguments.Add("--env");
+            arguments.Add("ASTROHYBRID_GAME_TITLE_ID");
+            arguments.Add(build.TitleId);
+        }
+        if (!string.IsNullOrWhiteSpace(build.Version))
+        {
+            arguments.Add("--env");
+            arguments.Add("ASTROHYBRID_GAME_VERSION");
+            arguments.Add(build.Version);
+        }
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.JumpHeight).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.JumpHeight, settings.CheatJumpHeight));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.InfiniteGlide).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.InfiniteGlide, settings.CheatInfiniteGlide));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.InfiniteHealth).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.InfiniteHealth, settings.CheatInfiniteHealth));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.MovementSpeed).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.MovementSpeed, settings.CheatMovementSpeed));
+        arguments.Add("--env");
+        arguments.Add(CheatCatalog.Get(CheatId.CoinMultiplier).EnvironmentVariable);
+        arguments.Add(CheatCatalog.SavedText(CheatId.CoinMultiplier, settings.CheatCoinMultiplier));
         if (settings.GpuIndex >= 0)
         {
             arguments.Add("--env");
