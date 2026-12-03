@@ -529,6 +529,35 @@ namespace AstroHybrid.App.Services
             {
                 // Without the file Kyty keeps its built-in keyboard layout.
             }
+            // Button prompts with the bound keys: Kyty swaps them in when the keyboard or mouse was used
+            // last (always in Keyboard & Mouse mode) and gives the game's back after pad input.
+            ZArchiveReader? archive = null;
+            try
+            {
+                // The player's own textures: from the setup's app0 folder, else from its app0.zar (read only).
+                byte[]? ReadGameFile(string guestPath)
+                {
+                    var loose = Path.Combine(runHybrid, "app0", guestPath.Replace('/', Path.DirectorySeparatorChar));
+                    if (File.Exists(loose)) return File.ReadAllBytes(loose);
+                    var archivePath = Path.Combine(runHybrid, "app0.zar");
+                    if (!File.Exists(archivePath)) return null;
+                    archive ??= ZArchiveReader.Open(archivePath);
+                    return archive.Entries.TryGetValue(guestPath, out var entry) ? archive.ReadEntry(entry, CancellationToken.None) : null;
+                }
+                if (KeyboardPrompts.WriteTable(runHybrid, ReadGameFile, KeyBindings.Effective(settings), AppendDebugLog) > 0)
+                {
+                    env["ASTROHYBRID_PROMPTS"] = KeyboardPrompts.FileName;
+                    env["ASTROHYBRID_PROMPTS_MODE"] = settings.Controller == KeyBindings.KeyboardControllerIndex ? "keyboard" : "auto";
+                }
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException)
+            {
+                AppendDebugLog($"button prompts skipped: {ex.Message}");
+            }
+            finally
+            {
+                archive?.Dispose();
+            }
 
             // Vibration strength in percent (0-200); the Switch boost follows it instead of being a flat
             // 96 of 255, which made low strengths louder than the setting itself (#36).

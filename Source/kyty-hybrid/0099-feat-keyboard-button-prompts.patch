@@ -1,0 +1,293 @@
+From e575882fe18276e0c8ce37c222ec6f7a7c666cc2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?M=C3=BCcahit=20P=C3=BCren?= <mucahitpuren@gmail.com>
+Date: Tue, 1 Dec 2026 20:31:17 +0300
+Subject: [PATCH] Keyboard button prompts that follow the device used last
+
+ASTROHYBRID_PROMPTS=<file> is a table the launcher writes: for each of the game's button textures
+its original bytes and a version with the bound keys drawn in. Before a BC7 texture is uploaded,
+its guest bytes are matched against the table (FNV-1a, then a full compare); a known texture gets
+the version for the device used last written into guest memory, so the upload reads it. A key or
+mouse button press shows the keys, a pad button or trigger the game's buttons: the known textures
+whose bytes are still one of the two versions are rewritten and invalidated, so the GPU copy follows
+on the next frame. ASTROHYBRID_PROMPTS_MODE=keyboard always shows the keys (Keyboard & Mouse mode).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../host_gpu/renderer/cache/buttonPrompts.cpp | 166 ++++++++++++++++++
+ .../host_gpu/renderer/cache/buttonPrompts.h   |  18 ++
+ .../host_gpu/renderer/cache/textureCache.cpp  |   6 +
+ .../presentation/window/hostInput.cpp         |  14 ++
+ 4 files changed, 204 insertions(+)
+ create mode 100644 src/graphics/host_gpu/renderer/cache/buttonPrompts.cpp
+ create mode 100644 src/graphics/host_gpu/renderer/cache/buttonPrompts.h
+
+diff --git a/src/graphics/host_gpu/renderer/cache/buttonPrompts.cpp b/src/graphics/host_gpu/renderer/cache/buttonPrompts.cpp
+new file mode 100644
+index 00000000..5b32df8f
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/buttonPrompts.cpp
+@@ -0,0 +1,166 @@
++#include "graphics/host_gpu/renderer/cache/buttonPrompts.h"
++
++#include "kernel/memory.h"
++
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace Libs::Graphics::ButtonPrompts {
++
++namespace {
++
++// File: "AHBP", version 1, count, texture size (little-endian uint32), then per texture the original
++// bytes and the keyboard bytes (size each).
++constexpr uint32_t MAGIC   = 0x50424841; // "AHBP"
++constexpr uint32_t VERSION = 1;
++
++struct Table {
++	uint32_t                                       size = 0;
++	std::vector<std::vector<uint8_t>>              versions[2]; // [0] the game's, [1] keyboard
++	std::unordered_map<uint64_t, std::pair<uint32_t, int>> by_hash; // FNV-1a -> (texture, version)
++	bool                                           forced_keyboard = false;
++};
++
++uint64_t Fnv1a(const uint8_t* data, size_t size) {
++	uint64_t hash = 0xcbf29ce484222325ull;
++	for (size_t i = 0; i < size; ++i) {
++		hash = (hash ^ data[i]) * 0x100000001b3ull;
++	}
++	return hash;
++}
++
++const Table* LoadTable() {
++	static const Table* table = []() -> const Table* {
++		const char* path = std::getenv("ASTROHYBRID_PROMPTS");
++		if (path == nullptr || path[0] == '\0') {
++			return nullptr;
++		}
++		std::ifstream file(path, std::ios::binary);
++		uint32_t      header[4] {};
++		if (!file.read(reinterpret_cast<char*>(header), sizeof(header)) || header[0] != MAGIC ||
++		    header[1] != VERSION || header[2] == 0 || header[2] > 256 || header[3] == 0 || header[3] > (1u << 22)) {
++			std::printf("Button prompts: %s is not a prompt table, keeping the game's buttons\n", path);
++			return nullptr;
++		}
++		auto* loaded = new Table;
++		loaded->size = header[3];
++		for (uint32_t i = 0; i < header[2]; ++i) {
++			for (auto& versions: loaded->versions) {
++				auto& bytes = versions.emplace_back(loaded->size);
++				if (!file.read(reinterpret_cast<char*>(bytes.data()), loaded->size)) {
++					std::printf("Button prompts: %s is cut short, keeping the game's buttons\n", path);
++					delete loaded;
++					return nullptr;
++				}
++			}
++			for (int v = 0; v < 2; ++v) {
++				loaded->by_hash[Fnv1a(loaded->versions[v][i].data(), loaded->size)] = {i, v};
++			}
++		}
++		const char* mode        = std::getenv("ASTROHYBRID_PROMPTS_MODE");
++		loaded->forced_keyboard = mode != nullptr && std::strcmp(mode, "keyboard") == 0;
++		std::printf("Button prompts: %u textures from %s (%s)\n", header[2], path,
++		            loaded->forced_keyboard ? "keyboard keys" : "follow the device used last");
++		return loaded;
++	}();
++	return table;
++}
++
++std::mutex                    g_mutex;
++std::map<uint64_t, uint32_t>  g_known; // guest address -> texture
++std::atomic<int>              g_shown {-1}; // the version guest memory should hold, -1 before any input
++
++int Wanted(const Table& table) {
++	if (table.forced_keyboard) {
++		return 1;
++	}
++	const int shown = g_shown.load(std::memory_order_acquire);
++	return shown < 0 ? 0 : shown;
++}
++
++// Which version of which texture the guest bytes at address are, if any.
++bool Identify(const Table& table, uint64_t address, std::vector<uint8_t>& bytes, uint32_t& texture, int& version) {
++	bytes.resize(table.size);
++	if (!LibKernel::Memory::TryReadBacking(address, bytes.data(), table.size)) {
++		return false;
++	}
++	const auto found = table.by_hash.find(Fnv1a(bytes.data(), table.size));
++	if (found == table.by_hash.end() ||
++	    std::memcmp(table.versions[found->second.second][found->second.first].data(), bytes.data(), table.size) != 0) {
++		return false;
++	}
++	texture = found->second.first;
++	version = found->second.second;
++	return true;
++}
++
++} // namespace
++
++void OnTextureUpload(uint64_t address, uint64_t size) {
++	const auto* table = LoadTable();
++	if (table == nullptr || size != table->size) {
++		return;
++	}
++	thread_local std::vector<uint8_t> bytes;
++	uint32_t                          texture = 0;
++	int                               version = 0;
++	if (!Identify(*table, address, bytes, texture, version)) {
++		return;
++	}
++	bool first = false;
++	{
++		std::scoped_lock lock(g_mutex);
++		first            = g_known.find(address) == g_known.end();
++		g_known[address] = texture;
++	}
++	const int wanted = Wanted(*table);
++	if (first) {
++		std::printf("Button prompts: texture %u at 0x%llx, shown as %s\n", texture,
++		            static_cast<unsigned long long>(address), wanted != 0 ? "keys" : "the game's buttons");
++		std::fflush(stdout);
++	}
++	if (version != wanted) {
++		// Before the upload reads the bytes, so no invalidation is needed.
++		(void)LibKernel::Memory::TryWriteBacking(address, table->versions[wanted][texture].data(), table->size);
++	}
++}
++
++void NoteDevice(bool keyboard) {
++	const auto* table = LoadTable();
++	const int   now   = keyboard ? 1 : 0;
++	if (table == nullptr || table->forced_keyboard || g_shown.exchange(now, std::memory_order_acq_rel) == now) {
++		return;
++	}
++	std::map<uint64_t, uint32_t> known;
++	{
++		std::scoped_lock lock(g_mutex);
++		known = g_known;
++	}
++	std::vector<uint8_t> bytes;
++	uint32_t             swapped = 0;
++	for (const auto& [address, texture]: known) {
++		uint32_t found   = 0;
++		int      version = 0;
++		// The game may have reused the memory: only bytes still holding the other version are replaced.
++		if (!Identify(*table, address, bytes, found, version) || found != texture || version == now) {
++			continue;
++		}
++		if (LibKernel::Memory::TryWriteBacking(address, table->versions[now][texture].data(), table->size)) {
++			LibKernel::Memory::InvalidateMemory(address, table->size);
++			++swapped;
++		}
++	}
++	std::printf("Button prompts: %s (%u textures swapped)\n", keyboard ? "keyboard keys" : "controller buttons",
++	            swapped);
++	std::fflush(stdout);
++}
++
++} // namespace Libs::Graphics::ButtonPrompts
+diff --git a/src/graphics/host_gpu/renderer/cache/buttonPrompts.h b/src/graphics/host_gpu/renderer/cache/buttonPrompts.h
+new file mode 100644
+index 00000000..2f61bd33
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/cache/buttonPrompts.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <cstdint>
++
++// AstroHybrid: keyboard button prompts. The launcher writes, for each of the game's button textures,
++// its original bytes and a version with the bound keys drawn in (ASTROHYBRID_PROMPTS=<file>). Uploads
++// of those textures are recognised by their guest bytes; the device used last picks which version the
++// guest memory holds (ASTROHYBRID_PROMPTS_MODE=keyboard keeps the keys, auto follows the input).
++namespace Libs::Graphics::ButtonPrompts {
++
++// Texture cache: a texture is about to be uploaded from [address, address + size). Swaps in the
++// version for the current device first when the bytes are one of the known textures.
++void OnTextureUpload(uint64_t address, uint64_t size);
++
++// Input thread: a key or mouse button (true) or a pad button or trigger (false) was pressed.
++void NoteDevice(bool keyboard);
++
++} // namespace Libs::Graphics::ButtonPrompts
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index ecf5f09d..f3f91a03 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -16,6 +16,7 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/memoryStats.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
++#include "graphics/host_gpu/renderer/cache/buttonPrompts.h"
+ #include "graphics/host_gpu/renderer/cache/texelImageLookup.h"
+ #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+@@ -2720,6 +2721,11 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
+ 		}
+ 	}
+ 	if (upload) {
++		// AstroHybrid button prompts: the keyboard or the game's version of a button texture, before
++		// its bytes are read (the button textures are BC7).
++		if (image.info.pixel_format == vk::Format::eBc7SrgbBlock || image.info.pixel_format == vk::Format::eBc7UnormBlock) {
++			ButtonPrompts::OnTextureUpload(image.info.data.address, image.info.data.size);
++		}
+ 		Profiler::ScopedFrameWait upload_time(Profiler::FrameWait::TextureUpload);
+ 		const CpGaps::Scope       upload_gap(CpGaps::Cat::TextureUpload);
+ 		// Attribution only: why this refresh happens and how much of the image was dirtied.
+diff --git a/src/graphics/presentation/window/hostInput.cpp b/src/graphics/presentation/window/hostInput.cpp
+index 7e62b6f6..d1848f0c 100644
+--- a/src/graphics/presentation/window/hostInput.cpp
++++ b/src/graphics/presentation/window/hostInput.cpp
+@@ -1,4 +1,6 @@
+ #include "graphics/presentation/window/hostInput.h"
++
++#include "graphics/host_gpu/renderer/cache/buttonPrompts.h"
+ #include "graphics/presentation/window/hostInputPulse.h"
+ 
+ #include <SDL3/SDL.h>
+@@ -746,12 +748,18 @@ int PollGamepadTouchPad(uint64_t now_ms) {
+ } // namespace
+ 
+ void HostInputPadButton(int id, int button, bool down) {
++	if (down) {
++		ButtonPrompts::NoteDevice(false);
++	}
+ 	const auto  source = InputMap::SourceFromButton(button);
+ 	const auto& map    = GetInputMap();
+ 	ApplyPadControl(id, map.PadControl(source), source, down);
+ }
+ 
+ void HostInputPadTrigger(int id, bool left, int value) {
++	if (value > 128) {
++		ButtonPrompts::NoteDevice(false);
++	}
+ 	const auto  source     = left ? LEFT_TRIGGER_SOURCE : RIGHT_TRIGGER_SOURCE;
+ 	const auto  control    = GetInputMap().PadControl(source);
+ 	if (control == INVALID_CONTROL) {
+@@ -824,10 +832,16 @@ void HostInputShutdown() {
+ 
+ void HostInputKey(int key_code, bool down) {
+ 	Common::HostInputTrace("host-key", key_code, down);
++	if (down) {
++		ButtonPrompts::NoteDevice(true);
++	}
+ 	g_input_pulse.Key(key_code, down, SDL_GetTicks(), ApplyHostKey);
+ }
+ 
+ void HostInputMouseButton(uint8_t mouse_button, bool down) {
++	if (down) {
++		ButtonPrompts::NoteDevice(true);
++	}
+ 	const auto& map = GetInputMap();
+ 	if (map.Custom() && mouse_button != 0) {
+ 		SetControl(map.FindMouseButton(mouse_button), down);
+-- 
+2.56.1.windows.1
+
