@@ -1,0 +1,279 @@
+From 7cefc8a62dc4181327b5229ff308eed74bdd6dd3 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 02 Dec 2026 23:07:00 -0800
+Subject: [PATCH] perf(libc): avoid repeated directory scans for literal names on Wine
+
+Resolve ordinary ASCII names through a filtered Wine directory query and
+retain every actual case match. A complete negative result can skip
+redundant host path probes after a missing leaf. Keep the existing walk
+for special names, module-stem searches, and unsupported queries.
+
+Keep each search fresh for mutable directories. Set
+APS5_WINE_LITERAL_NAMES=0 to use the previous path for comparison. Cover
+live mutations, literal masks, relinked modules, and case collisions,
+with two synthetic directory sizes for benchmarking.
+
+---
+ core/libs/prx/libc/src/General.cpp | 111 +++++++++++++++++++++++++++++++++
+ core/libs/tests/GuestPathCase.cpp  |  84 ++++++++++++++++++++++++-
+ 2 files changed, 193 insertions(+), 2 deletions(-)
+
+diff --git a/core/libs/prx/libc/src/General.cpp b/core/libs/prx/libc/src/General.cpp
+index 21c5e36..e4ac5d2 100644
+--- a/core/libs/prx/libc/src/General.cpp
++++ b/core/libs/prx/libc/src/General.cpp
+@@ -2,6 +2,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <array>
++#include <cstddef>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <mutex>
+@@ -28,6 +29,7 @@
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
++#include <winternl.h>
+ #include <io.h>
+ #else
+ #include <ctime>
+@@ -194,6 +196,96 @@ bool SameRelinkedStem(std::string_view filename, std::string_view name) {
+ }
+ 
+ #ifdef _WIN32
++using QueryDirectory = NTSTATUS (NTAPI*)(HANDLE, HANDLE, PIO_APC_ROUTINE, void*, PIO_STATUS_BLOCK,
++    void*, ULONG, FILE_INFORMATION_CLASS, BOOLEAN, PUNICODE_STRING, BOOLEAN);
++
++QueryDirectory WineDirectoryQuery() {
++    static const auto query = []() -> QueryDirectory {
++        const auto* flag = std::getenv("APS5_WINE_LITERAL_NAMES");
++        if (flag && std::strcmp(flag, "0") == 0) return nullptr;
++        const auto ntdll = GetModuleHandleW(L"ntdll.dll");
++        if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return nullptr;
++        return reinterpret_cast<QueryDirectory>(GetProcAddress(ntdll, "NtQueryDirectoryFile"));
++    }();
++    return query;
++}
++
++bool WineLiteralName(std::string_view name) {
++    if (name.empty() || name.back() == '.' || name.back() == ' ') return false;
++    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
++        return c >= 0x20 && c < 0x7f && std::string_view("\\/:*?\"<>|").find(c) == std::string_view::npos;
++    });
++}
++
++struct WineNameRecord {
++    ULONG nextOffset;
++    ULONG fileIndex;
++    ULONG nameLength;
++};
++
++bool QueryWineName(QueryDirectory query, const std::filesystem::path& directory, NameMatch& match,
++    bool& foundNativeName) {
++    const auto handle = CreateFileW(directory.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
++        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
++        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
++    if (handle == INVALID_HANDLE_VALUE) return false;
++    const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
++    auto maskText = std::filesystem::path(match.name).wstring();
++    const auto bytes = maskText.size() * sizeof(WCHAR);
++    if (bytes > std::numeric_limits<USHORT>::max() - sizeof(WCHAR)) return false;
++    UNICODE_STRING mask{static_cast<USHORT>(bytes), static_cast<USHORT>(bytes + sizeof(WCHAR)), maskText.data()};
++    alignas(WineNameRecord) std::array<std::byte, 4096> data;
++    constexpr auto namesInformation = static_cast<FILE_INFORMATION_CLASS>(12);
++    constexpr ULONG noMoreFiles = 0x80000006;
++    constexpr ULONG noSuchFile = 0xC000000F;
++    constexpr auto headerSize = sizeof(WineNameRecord);
++    // FindFirstFileExW's literal path closes the search after a small first batch. The
++    // NT query can report every case variant even on a Linux directory with collisions.
++    for (bool first = true;; first = false) {
++        IO_STATUS_BLOCK io{};
++        const auto status = static_cast<ULONG>(query(handle, nullptr, nullptr, nullptr, &io,
++            data.data(), static_cast<ULONG>(data.size()), namesInformation, FALSE,
++            first ? &mask : nullptr, first));
++        if (status == noMoreFiles || (first && status == noSuchFile)) return true;
++        if (status != 0 || io.Information < headerSize || io.Information > data.size()) return false;
++        for (std::size_t offset = 0;;) {
++            const auto remaining = io.Information - offset;
++            if (remaining < headerSize) return false;
++            WineNameRecord record{};
++            std::memcpy(&record, data.data() + offset, headerSize);
++            if (record.nameLength == 0 || record.nameLength > remaining - headerSize ||
++                record.nameLength % sizeof(WCHAR) != 0)
++                return false;
++            foundNativeName = true; // Windows may also match a short-name alias.
++            std::wstring fileName(record.nameLength / sizeof(WCHAR), L'\0');
++            std::memcpy(fileName.data(), data.data() + offset + headerSize, record.nameLength);
++            const std::filesystem::path filename(fileName);
++            if (SameName(filename.string(), match.name)) {
++                match.ambiguous = match.ambiguous || match.path.has_value();
++                match.path = directory / filename;
++            }
++            if (record.nextOffset == 0) break;
++            if (record.nextOffset < headerSize + record.nameLength || record.nextOffset >= remaining ||
++                record.nextOffset % alignof(WineNameRecord) != 0) return false;
++            offset += record.nextOffset;
++        }
++    }
++}
++
++bool MatchWineLiteralNames(const std::filesystem::path& directory, std::span<NameMatch> names) {
++    const auto query = WineDirectoryQuery();
++    if (!query || !std::all_of(names.begin(), names.end(), [](const NameMatch& item) {
++        return !item.stem && WineLiteralName(item.name);
++    })) return false;
++    std::vector<NameMatch> results(names.begin(), names.end());
++    for (auto& name : results) {
++        bool foundNativeName = false;
++        if (!QueryWineName(query, directory, name, foundNativeName)) return false;
++    }
++    std::move(results.begin(), results.end(), names.begin());
++    return true;
++}
++
+ bool CaseInsensitiveDirectoryWindows(const std::filesystem::path& directory) {
+     const auto handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
+         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+@@ -231,6 +323,7 @@ std::error_code MatchNamesWindows(const std::filesystem::path& directory, std::s
+ 
+ std::error_code MatchNames(const std::filesystem::path& directory, std::span<NameMatch> names) {
+ #ifdef _WIN32
++    if (MatchWineLiteralNames(directory, names)) return {};
+     bool stem = false;
+     for (const auto& name : names) stem = stem || name.stem;
+     if (!stem && CaseInsensitiveDirectoryWindows(directory)) return MatchNamesWindows(directory, names);
+@@ -302,6 +395,24 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
+     if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return direct;
+     const auto failure = GetLastError();
+     const bool missing = attributes == INVALID_FILE_ATTRIBUTES && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND);
++    if (missing && failure == ERROR_FILE_NOT_FOUND && !relative.empty() && WineLiteralName(relative.back())) {
++        // A successful lookup of the parent plus a complete negative for every possible
++        // leaf name avoids repeating Wine's case-insensitive fallback in symlink_status.
++        // Leave create/open/error handling to the caller and retain the existing resolver
++        // for matched names, alternate short names, and unrecognized filesystem behavior.
++        if (const auto query = WineDirectoryQuery()) {
++            const auto parent = direct.parent_path();
++            NameMatch name{relative.back()};
++            bool foundNativeName = false;
++            if (QueryWineName(query, parent, name, foundNativeName) && !foundNativeName) {
++                if (!module) return direct;
++                NameMatch relinked{RelinkedModuleName(direct).filename().string()};
++                if (WineLiteralName(relinked.name) &&
++                    QueryWineName(query, parent, relinked, foundNativeName) && !foundNativeName)
++                    return direct;
++            }
++        }
++    }
+     if (!missing && std::filesystem::exists(direct, error)) return direct;
+     for (auto last = relative.end(); last != relative.begin();) {
+         const auto parent = Child(root, JoinNames(std::vector<std::string>(relative.begin(), std::prev(last))));
+diff --git a/core/libs/tests/GuestPathCase.cpp b/core/libs/tests/GuestPathCase.cpp
+index 675bd28..246e73a 100644
+--- a/core/libs/tests/GuestPathCase.cpp
++++ b/core/libs/tests/GuestPathCase.cpp
+@@ -9,6 +9,7 @@
+ #include <cstdlib>
+ #include <fstream>
+ #include <stdexcept>
++#include <string_view>
+ 
+ static void Require(bool value) { if (!value) std::abort(); }
+ 
+@@ -20,7 +21,83 @@ static void CheckRead(const std::string& path, char expected) {
+     Require(sceKernelClose(fd) == 0);
+ }
+ 
+-int main() {
++static void CheckMiss(const std::string& path) {
++    Require(sceKernelOpen(path.c_str(), SCE_KERNEL_O_RDONLY, 0) == static_cast<int>(0x80020002u));
++}
++
++static void CheckLiveNames(const std::filesystem::path& directory) {
++    CheckMiss("Data/Later.bin");
++    { std::ofstream file(directory / "Data" / "LATER.BIN"); file << 'l'; }
++    CheckRead("Data/Later.bin", 'l');
++    std::filesystem::rename(directory / "Data" / "LATER.BIN", directory / "Data" / "RENAMED.BIN");
++    CheckMiss("Data/Later.bin");
++    CheckRead("Data/Renamed.bin", 'l');
++    Require(std::filesystem::remove(directory / "Data" / "RENAMED.BIN"));
++    CheckMiss("Data/Renamed.bin");
++
++    // A native filename mask must never turn these into another entry in the directory.
++    Require(ResolveDiskPath_nid_no_patch("Data/Sett*.ini").filename() == "Sett*.ini");
++    Require(ResolveDiskPath_nid_no_patch("Data/Settin?s.ini").filename() == "Settin?s.ini");
++
++    const auto moduleDir = directory / "Modules";
++    Require(std::filesystem::create_directories(moduleDir / "prx"));
++    { std::ofstream file(moduleDir / "prx" / "Lookup.prx.guest.prx"); file << 'm'; }
++    const auto resolved = RelinkedModulePath_nid_no_patch(moduleDir / "lOoKuP.prx");
++    Require(resolved.parent_path() == moduleDir / "prx");
++    Require(resolved.filename() == "Lookup.prx.guest.prx");
++    Require(std::filesystem::remove(resolved));
++    Require(RelinkedModulePath_nid_no_patch(moduleDir / "lOoKuP.prx") == moduleDir / "lOoKuP.prx");
++}
++
++static void CheckCollision(const std::filesystem::path& directory) {
++    const auto first = directory / "prx" / "Alpha.prx.guest.prx";
++    const auto second = directory / "prx" / "ALPHA.PRX.GUEST.PRX";
++    Require(std::filesystem::is_regular_file(first));
++    Require(std::filesystem::is_regular_file(second));
++    Require(!std::filesystem::equivalent(first, second));
++    bool ambiguous = false;
++    try { (void)RelinkedModulePath_nid_no_patch(directory / "aLpHa.prx"); }
++    catch (const std::runtime_error&) { ambiguous = true; }
++    Require(ambiguous);
++    Require(RelinkedModulePath_nid_no_patch(directory / "Exact.prx") == directory / "Exact.prx.guest.prx");
++}
++
++static void Benchmark(const std::filesystem::path& directory, int entries, int iterations) {
++    const auto modules = directory / "Bench";
++    const auto local = modules / "prx";
++    Require(std::filesystem::create_directories(local));
++    for (int i = 0; i < entries - 1; ++i) {
++        std::ofstream file(local / ("DirectoryEntry" + std::to_string(i) + ".BIN"));
++        Require(static_cast<bool>(file));
++    }
++    const auto module = local / "Lookup.prx.guest.prx";
++    { std::ofstream file(module); Require(static_cast<bool>(file)); }
++    const auto measure = [entries, iterations](const char* name, auto evaluate) {
++        evaluate();
++        const auto start = std::chrono::steady_clock::now();
++        for (int i = 0; i < iterations; ++i) evaluate();
++        const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
++        std::printf("%s: %.1f us/lookup (%d directory entries, %d lookups)\n", name,
++            elapsed.count() / iterations, entries, iterations);
++    };
++    measure("missing", [] { CheckMiss("Bench/prx/MissingEntry.bin"); });
++    measure("case mismatch", [] {
++        FileStat status{};
++        Require(sceKernelStat("Bench/prx/dIRECTORYeNTRY1017.bin", &status) == 0);
++    });
++    measure("nested module case fallback", [&] {
++        Require(RelinkedModulePath_nid_no_patch(modules / "lOoKuP.prx") == module);
++    });
++}
++
++int main(int argc, char** argv) {
++    if (argc == 3 && std::string_view(argv[1]) == "--collision-fixture") {
++        CheckCollision(std::filesystem::path(argv[2]));
++        return 0;
++    }
++    const bool benchmark = argc == 2 && std::string_view(argv[1]) == "--benchmark";
++    const bool benchmarkLarge = argc == 2 && std::string_view(argv[1]) == "--benchmark-large";
++    Require(argc == 1 || benchmark || benchmarkLarge);
+     const auto host = std::filesystem::canonical(std::filesystem::current_path());
+     const auto name = "AnyPS5-Case-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+     const auto directory = host / name;
+@@ -47,7 +124,10 @@ int main() {
+     Require(sceKernelOpen("data/nested/NEW.dat", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_WRONLY, 0600) == static_cast<int>(0x80020011u));
+     Require(rename_nid_postfix("DATA/NESTED/new.dat", "data/nested/Moved.DAT") == 0);
+     Require(remove_nid_postfix("DATA/NESTED/moved.dat") == 0);
+-    Require(sceKernelOpen("data/nested/missing", SCE_KERNEL_O_RDONLY, 0) == static_cast<int>(0x80020002u));
++    CheckMiss("data/nested/missing");
++    CheckLiveNames(directory);
++    if (benchmark) Benchmark(directory, 1024, 200);
++    if (benchmarkLarge) Benchmark(directory, 12288, 40);
+     AddPathAlias_nid_no_patch("case-mount", (directory / "Data").string().c_str());
+     CheckRead("/CASE-MOUNT/settings.INI", 'x');
+     Require(access_nid_postfix("/case-mount-other/Settings.ini", 0) == -1);
