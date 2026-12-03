@@ -51,3 +51,54 @@
   - Wall: **31.01 ms/frame (323 frames / 10s)** (**+22.8% CP throughput**) | Commit: **19.82 ms (4811 draws/f)** (**-29.6%**) | Gap: **11.19 ms** (`idle 5.497 ms`, `headwait.deep 0.269 ms`)
 - **Steady-State `DrawRun 10s`**:
   - `activity by service command=3` (**-99.96%**), `submission resume=1245` (**-52.9%**), `continued=74.4%`
+
+## Proton gameplay on the i9-14900K and RTX 5080
+
+Core i9-14900K, GeForce RTX 5080, NVIDIA 620.73.04, GE-Proton11-12. Both arms used AstroHybrid v1.2.33, the same `AstroBot-NonRT-SoftAssert.exe` and title revision 01.019.000, 3840 × 2160 fullscreen output, Mailbox presentation at the default 60 Hz virtual vblank, DLSS Quality, faster lighting, Reflex, and 100% game speed. DLSS and FSR frame generation were disabled. Both arms used the normal release presets and a warm pipeline cache. Toolchain builds and fixture tests ran separately from gameplay.
+
+The paired arms used the pinned Kyty renderer built with LLVM 22.1.3, Windows SDK and the release profile, and the pinned AnyPS5 libc built with WinLibs GCC 15.2.0 r7. Each run started from the same save. A renderer acknowledgement recorded a timestamp on the same clock as the native guest-flip CSV at each route boundary.
+
+Values read control → patched. Mean FPS and 1% lows are averaged across boots. The ten-second minimum and the largest per-run p99 report the worst repetition. The last column pools all complete frame intervals.
+
+| Scene | FPS cap | Pairs | Mean native FPS | Slowest 10 s FPS | p99 interval (ms) | 1% low FPS | Intervals >33.3 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sky Garden fly-in | 60 | 2 | 39.7 → 54.1 | 37.5 → 52.0 | 33.8 → 33.6 | 5.5 → 18.6 | 22.7% → 6.5% |
+| Sky Garden on foot | 60 | 2 | 44.8 → 60.0 | 42.2 → 59.9 | 33.8 → 17.0 | 29.5 → 58.3 | 20.1% → 0.0% |
+| Opening ship, first minute | 60 | 2 | 37.8 → 53.0 | 5.3 → 18.3 | 200.0 → 66.7 | 4.9 → 12.2 | 12.0% → 5.3% |
+| Sky Garden fly-in | Uncapped | 1 | 46.7 → 50.7 | 44.4 → 48.5 | 33.6 → 33.6 | 5.6 → 5.9 | 10.6% → 7.1% |
+| Sky Garden on foot | Uncapped | 1 | 56.8 → 60.0 | 56.3 → 59.9 | 33.4 → 17.0 | 29.8 → 58.0 | 3.4% → 0.0% |
+| Opening ship, first minute | Uncapped | 1 | 40.4 → 53.3 | 5.3 → 21.0 | 200.0 → 66.7 | 4.9 → 14.1 | 6.9% → 5.4% |
+
+Before the cap fix, three uncapped pairs with the same CP and filesystem changes averaged 46.5 → 52.9 FPS in the Sky Garden fly-in, 55.0 → 59.2 FPS on foot, and 40.0 → 52.9 FPS in the opening ship. The slowest ten-second intro window improved from 5.3 to 17.8 FPS. Turning on the 60 FPS cap with those two changes yielded 40.0 FPS in the fly-in and 53.2 on foot in one run. The table above uses the final renderer, which also includes the cap fix.
+
+The first 30 seconds of the uncapped opening ship averaged 20.7 FPS on the control and 46.6 FPS on the patched build. The level-start acknowledgement arrived 162 and 59 seconds after the renderer clock started, respectively. That loading time is excluded from gameplay FPS.
+
+Both capped on-foot replays held at least 59.9 FPS in every ten-second window. The fly-in and the opening ship still fall below 60 native FPS in sustained windows. One patched capped ship replay included a 717 ms frame in its first second. A separately instrumented fly-in identified roughly 2,900–3,100 draws per frame in the main five-color pass, with buffer rebinding and descriptor work on the renderer CPU. The slow opening starfield still issues frequent missing-file probes under Wine. Detailed profiles ran outside the comparisons above.
+
+### Replaying these routes
+
+1. Use a private copy of the launcher settings and save. Enable `KYTY_FRAME_TIMES_LOG` and `KYTY_LIVE_FILE`. Set `ASTROHYBRID_DLSSG=0`, `ASTROHYBRID_FSRFG=0` and `ASTROHYBRID_FPS_LIMIT=unlimited`. Warm the cache, then alternate fresh control and patched boots, reversing their order for the second pair. Repeat with `ASTROHYBRID_FPS_LIMIT=60` to check pacing.
+2. For Sky Garden, append `-skipIntro true -lvl underwater_aerial_garden` to the staged title arguments. Start at the named level-start log line. End the fly-in when `sublevel_locator_veg_chibi` transitions from 6 to 7. Wait 20 seconds and score 18 seconds of timed stick movement and four jumps. Repeat the same input on each arm.
+3. For the opening ship, use `-skipIntro true -lvl intro_next` and score 60 seconds after the named level-start message. Loading, blank startup frames and level transitions before that message fall outside the scored window. Capture the rendered scene after each route.
+4. Write a new `KYTY_LIVE_SEQ` at each boundary and align the acknowledged `t_us` with the native flip CSV. Divide delivered flips by elapsed time for FPS. The slowest ten seconds is the minimum count in any complete rolling ten-second window. The 1% low is the reciprocal of the mean of the slowest 1% of complete frame intervals.
+
+For fly-in markers 101 and 102 and traversal markers 103 and 104, the following command reports both windows.
+
+```sh
+python Tests/native_frame_windows.py frames.csv Logs/hybrid-run.out.log --window 101:102 --window 103:104
+```
+
+For the movement replay, set `APS5_PAD_INPUT_FILE` to a private file. At the following offsets from the acknowledged traversal start, atomically replace the file with one line containing `sequence buttons hold_ms left_x left_y 128 128`. Increment the sequence for each press. Button 16384 is Cross and 128 is a neutral axis.
+
+| Offset (ms) | Hold (ms) | Buttons | Left X | Left Y |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 2000 | 0 | 128 | 24 |
+| 2250 | 1500 | 16384 | 128 | 24 |
+| 4500 | 2000 | 0 | 215 | 96 |
+| 6750 | 1500 | 16384 | 215 | 96 |
+| 9000 | 2000 | 0 | 128 | 232 |
+| 11250 | 1500 | 16384 | 128 | 232 |
+| 13500 | 2000 | 0 | 40 | 152 |
+| 15750 | 1500 | 16384 | 40 | 152 |
+
+For the ship, leave the controller neutral and use the start and end acknowledgements for the first minute.
