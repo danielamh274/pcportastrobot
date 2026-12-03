@@ -5,7 +5,22 @@ using System.Linq;
 using System.Threading.Tasks;
 using AstroHybrid.App.Avalonia.Services;
 
-if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+foreach (bool fullscreen in new[] { false, true })
+{
+    var display = Backend.DisplayArguments(new AppSettings { Width = 3440, Height = 1440, Fullscreen = fullscreen });
+    if (!display.SequenceEqual(new[]
+        {
+            "--env", "KYTY_GPU_WIDTH", "3440",
+            "--env", "KYTY_GPU_HEIGHT", "1440",
+            "--env", "KYTY_GPU_FULLSCREEN", fullscreen ? "1" : "0",
+        }))
+        throw new Exception("Incorrect display arguments");
+}
+if (!OperatingSystem.IsLinux())
+{
+    Console.WriteLine("Display argument checks passed. Process lifecycle checks require Linux.");
+    return;
+}
 var root = Directory.CreateTempSubdirectory("astrohybrid-backend-test-").FullName;
 try
 {
@@ -24,6 +39,7 @@ def emit(stream, prefix):
         print(f"{prefix}{n}", file=stream, flush=True)
 
 if sys.argv[1] == "run":
+    assert sys.argv[sys.argv.index("KYTY_GPU_FULLSCREEN") + 1] == "0"
     i = sys.argv.index("ASTROHYBRID_DS_SPEAKER_VOLUME")
     assert sys.argv[i+1] == "35"
     assert sys.argv[sys.argv.index("KYTY_GPU_WIDTH")+1] == "1920"

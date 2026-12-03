@@ -17,7 +17,7 @@
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
 
             <CheckBox Grid.Row="1" Grid.Column="1" x:Name="FullscreenBox"
-                      Content="Start in fullscreen" IsCheckedChanged="OnCheckCommitted" />
+                      Content="Start in borderless fullscreen" IsCheckedChanged="OnCheckCommitted" />
 
             <TextBlock Grid.Row="2" Grid.Column="0" Text="Window size" Classes="body"
                        VerticalAlignment="Center" />
