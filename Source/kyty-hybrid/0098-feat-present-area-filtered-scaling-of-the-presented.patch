@@ -1,0 +1,801 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] feat(present): area-filtered scaling of the presented picture
+
+The guest frame (a 3840x2160 VideoOut buffer whatever the window) reaches the
+swapchain through a linear vkCmdBlitImage. Shrinking by a non-integer ratio
+(2560x1440, 3440x1440) weighs source texels unevenly in a fixed pattern (a
+static beat on fine and dithered detail), and beyond 2:1 (1280x720, 1600x900)
+it skips texels outright.
+
+ASTROHYBRID_PRESENT_FILTER=area|box|bilinear (default area) draws such shrinks
+with PresentFilter: area averages each target pixel over the texels it covers,
+so every texel contributes evenly at any ratio; box keeps the two-texel box of
+KYTY_PRESENT_BOX_DOWNSCALE=1 (which still selects it), now beyond 2:1 as well;
+bilinear restores the blit. 1:1, an exact 2:1 and upscales keep the blit, as
+does a frame FSR frame generation presents (its HUD-less copy is blitted).
+PresentFilter now draws into a rectangle of the target, so a letterboxed
+picture can be filtered too. The chosen path is logged once per change.
+---
+ CMakeLists.txt                                |   8 ++
+ .../shaders/gpu_video_out_downscale.frag      |  96 ++++++++-----
+ .../presentation/window/presentFilterPolicy.h | 118 ++++++++++++++++
+ .../presentation/window/swapchain.cpp         |  96 ++++++++-----
+ .../presentation/window/windowInternal.h      |  21 ++-
+ tests/PresentFilterPolicyTests.cpp            | 130 ++++++++++++++++++
+ tests/ShaderRecompilerComputeTests.cpp        |  85 +++++++++---
+ 7 files changed, 460 insertions(+), 94 deletions(-)
+ create mode 100644 src/graphics/presentation/window/presentFilterPolicy.h
+ create mode 100644 tests/PresentFilterPolicyTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..29c402e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -766,6 +766,12 @@ target_compile_definitions(u59_preset_tests PRIVATE
+ if(LINUX)
+ 	target_link_libraries(u59_preset_tests Threads::Threads)
+ endif()
++# ASTROHYBRID_PRESENT_FILTER (graphics/presentation/window/presentFilterPolicy.h): the scaling
++# path and the area filter taps used for the presented picture.
++add_executable(present_filter_policy_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/PresentFilterPolicyTests.cpp"
++)
++target_include_directories(present_filter_policy_tests PRIVATE ${inc_headers})
+ add_executable(lru_cache_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/LruCacheTests.cpp"
+ )
+@@ -1254,6 +1260,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME lod_stats_report COMMAND $<TARGET_FILE:lod_stats_report_tests>)
+ 	add_test(NAME game_patch_filter COMMAND $<TARGET_FILE:game_patch_filter_tests>)
+ 	add_test(NAME u59_preset COMMAND $<TARGET_FILE:u59_preset_tests>)
++	add_test(NAME present_filter_policy COMMAND $<TARGET_FILE:present_filter_policy_tests>)
+ 	add_test(NAME shader_codegen
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --codegen-only)
+ 	add_test(NAME lod_stats_codegen
+@@ -2472,6 +2479,7 @@ if(BUILD_TESTING)
+ 		game_patch_filter_tests
+ 		u59_preset_tests
+ 		lru_cache_tests
++		present_filter_policy_tests
+ 		spirv_local_arrays_tests
+ 		pipeline_fast_first_tests
+ 		pipeline_snapshot_tests
+diff --git a/src/graphics/host_gpu/shaders/gpu_video_out_downscale.frag b/src/graphics/host_gpu/shaders/gpu_video_out_downscale.frag
+index 4fc08a4..170c0c6 100644
+--- a/src/graphics/host_gpu/shaders/gpu_video_out_downscale.frag
++++ b/src/graphics/host_gpu/shaders/gpu_video_out_downscale.frag
+@@ -1,48 +1,74 @@
+ #version 450
+ 
+-// Presents one mip level of a prepared frame to a smaller swapchain image (see PresentFilter).
+-// Each target pixel averages a two-texel box of the source on every downscaled axis, which
+-// cancels one-texel dither patterns at any phase; an axis that is not downscaled interpolates
+-// linearly like a blit.
++// Presents one mip level of a prepared frame to a smaller area of the swapchain image (see
++// PresentFilter in windowInternal.h). On each downscaled axis a target pixel averages the source
++// texels under its footprint, weighted by how much of each texel it covers:
++// - mode 0 (area): the footprint is the pixel itself, `scale` texels wide, so every source texel
++//   contributes to the picture exactly once (no skipped texels at 1.5x, 3x or any ratio).
++// - mode 1 (two-texel box, KYTY_PRESENT_BOX_DOWNSCALE): at least two texels wide, which also cancels
++//   one-texel dither patterns at any phase.
++// An axis that is not downscaled interpolates linearly like a blit.
+ 
+ layout(location = 0) out vec4 color;
+-layout(binding = 0) uniform sampler2D source; // linear, clamp to edge
++layout(binding = 0) uniform sampler2D source; // sampled with texelFetch
+ layout(push_constant) uniform Downscale {
+-	ivec2 size;  // extent of the source level
+-	vec2  scale; // source texels per target pixel
++	ivec2 size;   // extent of the source level
++	vec2  scale;  // source texels per target pixel
++	ivec2 origin; // top-left target pixel of the picture
+ 	int   level;
++	int   mode;
+ };
+ 
+-// The box [c - 1, c + 1] (source texels) covers texels t, t + 1 and t + 2 with weights
+-// (1 - f) / 2, 1 / 2 and f / 2, where t + f = c - 1. One linear tap at a reads the first two,
+-// one at b the third. Positions are in texels, weights sum to one.
+-void Taps(float c, float s, out float a, out float wa, out float b, out float wb) {
+-	if (s > 1.0) {
+-		const float t = floor(c - 1.0);
+-		const float f = c - 1.0 - t;
+-		a             = t + 0.5 + 1.0 / (2.0 - f);
+-		wa            = 1.0 - 0.5 * f;
+-		b             = t + 2.5;
+-		wb            = 0.5 * f;
+-	} else {
+-		a  = c;
+-		wa = 1.0;
+-		b  = c;
+-		wb = 0.0;
++const int MAX_TAPS = 8; // footprint of up to 6 texels (a 6:1 downscale) plus partial ends
++
++// The texels (first .. first + count - 1) and weights of one axis for target pixel centre `c`
++// (in source texels). Weights sum to one.
++int Taps(float c, float s, int extent, out int first, out float weights[MAX_TAPS]) {
++	for (int i = 0; i < MAX_TAPS; i++) {
++		weights[i] = 0.0;
++	}
++	if (s <= 1.0) {
++		// Linear interpolation between the two nearest texel centres, as a linear blit.
++		const float p = c - 0.5;
++		first         = int(floor(p));
++		const float f = p - float(first);
++		weights[0]    = 1.0 - f;
++		weights[1]    = f;
++		return 2;
++	}
++	const float width = min(mode == 1 ? max(s, 2.0) : s, float(MAX_TAPS - 2));
++	const float lo    = c - 0.5 * width;
++	const float hi    = c + 0.5 * width;
++	first             = int(floor(lo));
++	const int count   = min(int(ceil(hi)) - first, MAX_TAPS);
++	float     total   = 0.0;
++	for (int i = 0; i < count; i++) {
++		const float t0 = float(first + i);
++		const float w  = max(min(hi, t0 + 1.0) - max(lo, t0), 0.0);
++		weights[i]     = w;
++		total += w;
+ 	}
++	for (int i = 0; i < count; i++) {
++		weights[i] /= total;
++	}
++	return count;
+ }
+ 
+ void main() {
+-	const vec2 c = gl_FragCoord.xy * scale;
+-	float      ax, wax, bx, wbx, ay, way, by, wby;
+-	Taps(c.x, scale.x, ax, wax, bx, wbx);
+-	Taps(c.y, scale.y, ay, way, by, wby);
+-	const vec2  texel = 1.0 / vec2(size);
+-	const float lod   = float(level);
+-	color = (textureLod(source, vec2(ax, ay) * texel, lod) * wax +
+-	         textureLod(source, vec2(bx, ay) * texel, lod) * wbx) *
+-	            way +
+-	        (textureLod(source, vec2(ax, by) * texel, lod) * wax +
+-	         textureLod(source, vec2(bx, by) * texel, lod) * wbx) *
+-	            wby;
++	const vec2 c = (gl_FragCoord.xy - vec2(origin)) * scale;
++	int        fx, fy;
++	float      wx[MAX_TAPS], wy[MAX_TAPS];
++	const int  nx = Taps(c.x, scale.x, size.x, fx, wx);
++	const int  ny = Taps(c.y, scale.y, size.y, fy, wy);
++	const ivec2 last = size - ivec2(1);
++	vec4        sum  = vec4(0.0);
++	for (int j = 0; j < ny; j++) {
++		vec4 row = vec4(0.0);
++		for (int i = 0; i < nx; i++) {
++			// Clamp to edge, like the sampler of a blit.
++			row += texelFetch(source, clamp(ivec2(fx + i, fy + j), ivec2(0), last), level) * wx[i];
++		}
++		sum += row * wy[j];
++	}
++	color = sum;
+ }
+diff --git a/src/graphics/presentation/window/presentFilterPolicy.h b/src/graphics/presentation/window/presentFilterPolicy.h
+new file mode 100644
+index 0000000..b6fb9c6
+--- /dev/null
++++ b/src/graphics/presentation/window/presentFilterPolicy.h
+@@ -0,0 +1,118 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_PRESENTFILTERPOLICY_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_PRESENTFILTERPOLICY_H_
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++
++// How the guest frame is scaled into the swapchain image (swapchain.cpp, PresentFilter).
++//
++// ASTROHYBRID_PRESENT_FILTER=area|box|bilinear (default area). KYTY_PRESENT_BOX_DOWNSCALE=1, the
++// earlier switch, selects box when ASTROHYBRID_PRESENT_FILTER is unset.
++// - bilinear: a linear vkCmdBlitImage. Shrinking by a non-integer ratio (3840x2160 into 2560x1440 or
++//   3440x1440) or by more than 2x reads only some source texels: the skipped ones alias (shimmer,
++//   a static diagonal beat on dithered surfaces).
++// - area: each target pixel averages the source texels it covers, weighted by coverage, so every
++//   texel contributes once at any ratio.
++// - box: like area with a footprint of at least two texels, which also cancels one-texel dither
++//   patterns at any phase (BryanKAdams/KytyPS5 6b00e83), at the cost of some sharpness.
++// 1:1, an exact 2:1 on both axes (where a linear blit already is the 2x2 box) and upscales keep
++// the blit in every mode.
++namespace Libs::Graphics::PresentFilterPolicy {
++
++enum class Mode : uint8_t { Bilinear, Area, Box };
++
++struct Setting {
++	Mode mode  = Mode::Area;
++	bool valid = true; // false: unrecognised ASTROHYBRID_PRESENT_FILTER text (area is used)
++};
++
++[[nodiscard]] inline bool EqualsLower(const char* a, const char* b) noexcept {
++	for (; *a != '\0' && *b != '\0'; a++, b++) {
++		const char x = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
++		if (x != *b) {
++			return false;
++		}
++	}
++	return *a == '\0' && *b == '\0';
++}
++
++[[nodiscard]] inline Setting Parse(const char* value, const char* legacy_box) noexcept {
++	if (value == nullptr || *value == '\0') {
++		const bool box = legacy_box != nullptr && legacy_box[0] == '1' && legacy_box[1] == '\0';
++		return {box ? Mode::Box : Mode::Area, true};
++	}
++	if (EqualsLower(value, "area")) {
++		return {Mode::Area, true};
++	}
++	if (EqualsLower(value, "box")) {
++		return {Mode::Box, true};
++	}
++	if (EqualsLower(value, "bilinear") || EqualsLower(value, "linear") || EqualsLower(value, "blit")) {
++		return {Mode::Bilinear, true};
++	}
++	return {Mode::Area, false};
++}
++
++[[nodiscard]] inline const char* Name(Mode mode) noexcept {
++	switch (mode) {
++		case Mode::Bilinear: return "bilinear blit";
++		case Mode::Area: return "area filter";
++		case Mode::Box: return "two-texel box filter";
++	}
++	return "?";
++}
++
++// Whether the frame goes through PresentFilter instead of the linear blit.
++[[nodiscard]] inline bool UsesFilter(Mode mode, uint32_t src_w, uint32_t src_h, uint32_t dst_w,
++                                     uint32_t dst_h) noexcept {
++	if (mode == Mode::Bilinear || dst_w == 0 || dst_h == 0) {
++		return false;
++	}
++	const bool shrinks = src_w > dst_w || src_h > dst_h;
++	const bool halves  = src_w == 2ull * dst_w && src_h == 2ull * dst_h;
++	return shrinks && !halves;
++}
++
++// CPU model of gpu_video_out_downscale.frag's per-axis taps (tests): the first texel and the
++// weights for the target pixel whose centre is `c` source texels from the picture's edge.
++inline constexpr int MaxTaps = 8;
++struct Taps {
++	int                         first = 0;
++	int                         count = 0;
++	std::array<float, MaxTaps>  weights {};
++};
++
++[[nodiscard]] inline Taps AxisTaps(Mode mode, float c, float s) noexcept {
++	Taps taps;
++	if (s <= 1.0f) {
++		const float p    = c - 0.5f;
++		taps.first       = static_cast<int>(std::floor(p));
++		const float f    = p - static_cast<float>(taps.first);
++		taps.weights[0]  = 1.0f - f;
++		taps.weights[1]  = f;
++		taps.count       = 2;
++		return taps;
++	}
++	const float width = std::min(mode == Mode::Box ? std::max(s, 2.0f) : s, static_cast<float>(MaxTaps - 2));
++	const float lo    = c - 0.5f * width;
++	const float hi    = c + 0.5f * width;
++	taps.first        = static_cast<int>(std::floor(lo));
++	taps.count        = std::min(static_cast<int>(std::ceil(hi)) - taps.first, MaxTaps);
++	float total       = 0.0f;
++	for (int i = 0; i < taps.count; i++) {
++		const float t0  = static_cast<float>(taps.first + i);
++		const float w   = std::max(std::min(hi, t0 + 1.0f) - std::max(lo, t0), 0.0f);
++		taps.weights[i] = w;
++		total += w;
++	}
++	for (int i = 0; i < taps.count; i++) {
++		taps.weights[i] /= total;
++	}
++	return taps;
++}
++
++} // namespace Libs::Graphics::PresentFilterPolicy
++
++#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_PRESENTFILTERPOLICY_H_
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index 901a390..eb54ba7 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -19,11 +19,13 @@
+ #include "graphics/presentation/presenter.h"
+ #include "graphics/presentation/systemOverlay.h"
+ #include "graphics/presentation/videoOut.h"
++#include "graphics/presentation/window/presentFilterPolicy.h"
+ #include "graphics/presentation/window/windowInternal.h"
+ 
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <optional>
+@@ -766,13 +768,19 @@ bool Swapchain::PrepareSystemOverlay() {
+ 	return m_system_overlay->PrepareFrame(m_extent, m_format, ImageCount());
+ }
+ 
+-// KYTY_PRESENT_BOX_DOWNSCALE=1: present 1-2x downscales with PresentFilter (windowInternal.h).
+-static bool PresentBoxDownscaleEnabled() {
+-	static const bool enabled = [] {
+-		const auto* value = std::getenv("KYTY_PRESENT_BOX_DOWNSCALE");
+-		return value != nullptr && std::strcmp(value, "1") == 0;
++// ASTROHYBRID_PRESENT_FILTER / KYTY_PRESENT_BOX_DOWNSCALE (presentFilterPolicy.h). Evaluated once.
++static PresentFilterPolicy::Mode PresentFilterMode() {
++	static const PresentFilterPolicy::Mode mode = [] {
++		const auto* value   = std::getenv("ASTROHYBRID_PRESENT_FILTER");
++		const auto  setting = PresentFilterPolicy::Parse(value, std::getenv("KYTY_PRESENT_BOX_DOWNSCALE"));
++		if (!setting.valid) {
++			std::printf("ASTROHYBRID_PRESENT_FILTER must be area, box or bilinear (got '%s'): area\n", value);
++		}
++		std::printf("Present: scaling filter %s (ASTROHYBRID_PRESENT_FILTER)\n", PresentFilterPolicy::Name(setting.mode));
++		std::fflush(stdout);
++		return setting.mode;
+ 	}();
+-	return enabled;
++	return mode;
+ }
+ 
+ // A pipeline that draws the fullscreen triangle with `fragment_code` into one `format` attachment.
+@@ -832,23 +840,18 @@ static vk::Pipeline CreateFullscreenPipeline(vk::Device device, vk::PipelineLayo
+ 	return pipeline;
+ }
+ 
+-bool PresentNeedsFilter(vk::Extent2D source, vk::Extent2D target) noexcept {
+-	const bool shrinks = source.width > target.width || source.height > target.height;
+-	const bool halves =
+-	    source.width == 2ull * target.width && source.height == 2ull * target.height;
+-	return shrinks && !halves && source.width <= 2ull * target.width &&
+-	       source.height <= 2ull * target.height;
+-}
+-
+ void PresentFilter::Record(vk::Device device, vk::CommandBuffer command, vk::ImageView source_view,
+                            uint32_t level, vk::Extent2D source, vk::ImageView target_view,
+-                           vk::Format target_format, vk::Extent2D target) {
++                           vk::Format target_format, vk::Extent2D target, vk::Rect2D area, bool box) {
++	// gpu_video_out_downscale.frag's push constants.
+ 	struct Constants {
+ 		int32_t  size[2];
+ 		float    scale[2];
++		int32_t  origin[2];
+ 		uint32_t level;
++		int32_t  mode; // 0 area, 1 two-texel box
+ 	};
+-	static_assert(sizeof(Constants) == 20);
++	static_assert(sizeof(Constants) == 32);
+ 	if (m_layout == nullptr) {
+ 		vk::SamplerCreateInfo sampler {};
+ 		sampler.magFilter    = vk::Filter::eLinear;
+@@ -897,16 +900,21 @@ void PresentFilter::Record(vk::Device device, vk::CommandBuffer command, vk::Ima
+ 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_layout, 0, 1, &write);
+ 	const Constants constants {
+ 	    {static_cast<int32_t>(source.width), static_cast<int32_t>(source.height)},
+-	    {static_cast<float>(source.width) / static_cast<float>(target.width),
+-	     static_cast<float>(source.height) / static_cast<float>(target.height)},
+-	    level};
++	    {static_cast<float>(source.width) / static_cast<float>(area.extent.width),
++	     static_cast<float>(source.height) / static_cast<float>(area.extent.height)},
++	    {area.offset.x, area.offset.y},
++	    level,
++	    box ? 1 : 0};
+ 	command.pushConstants(m_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(constants),
+ 	                      &constants);
+ 	command.bindPipeline(vk::PipelineBindPoint::eGraphics, m_pipeline);
++	// A picture that covers the whole target replaces it; a smaller one (letterboxed) keeps what
++	// the caller put around it.
++	const bool whole = area.offset.x == 0 && area.offset.y == 0 && area.extent == target;
+ 	vk::RenderingAttachmentInfo attachment {};
+ 	attachment.imageView   = target_view;
+ 	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
+-	attachment.loadOp      = vk::AttachmentLoadOp::eDontCare;
++	attachment.loadOp      = whole ? vk::AttachmentLoadOp::eDontCare : vk::AttachmentLoadOp::eLoad;
+ 	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
+ 	vk::RenderingInfo rendering {};
+ 	rendering.renderArea.extent    = target;
+@@ -914,11 +922,14 @@ void PresentFilter::Record(vk::Device device, vk::CommandBuffer command, vk::Ima
+ 	rendering.colorAttachmentCount = 1;
+ 	rendering.pColorAttachments    = &attachment;
+ 	command.beginRendering(&rendering);
+-	const vk::Viewport viewport {
+-	    0.0f, 0.0f, static_cast<float>(target.width), static_cast<float>(target.height), 0.0f, 1.0f};
+-	const vk::Rect2D scissor {{0, 0}, target};
++	const vk::Viewport viewport {static_cast<float>(area.offset.x),
++	                             static_cast<float>(area.offset.y),
++	                             static_cast<float>(area.extent.width),
++	                             static_cast<float>(area.extent.height),
++	                             0.0f,
++	                             1.0f};
+ 	command.setViewport(0, 1, &viewport);
+-	command.setScissor(0, 1, &scissor);
++	command.setScissor(0, 1, &area);
+ 	command.draw(3, 1, 0, 0);
+ 	command.endRendering();
+ }
+@@ -1070,18 +1081,38 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	auto       vk_command      = command.Handle();
+ 	const bool draw_overlay    = overlay.frame != nullptr;
+ 	const bool draw_attachment = draw_overlay || draw_system_overlay;
+-	// KYTY_PRESENT_BOX_DOWNSCALE: shrinking by less than 2x draws with PresentFilter instead of
+-	// the blit (windowInternal.h).
++	// ASTROHYBRID_PRESENT_FILTER (presentFilterPolicy.h): a non-integer or more than 2:1 shrink draws
++	// with PresentFilter instead of the blit.
+ 	const vk::Extent2D source_extent =
+ 	    source != nullptr ? vk::Extent2D {source->image.extent.width, source->image.extent.height}
+ 	                      : vk::Extent2D {};
+-	const bool filtered = source != nullptr && PresentBoxDownscaleEnabled() &&
+-	                      PresentNeedsFilter(source_extent, m_extent);
+-	// ASTROHYBRID_FSRFG (renderer/fsr.h): the HUD-less copy of this frame was scaled with the blit
+-	// below, so it is used with that blit only.
+-	if (Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle))) {
++	// ASTROHYBRID_FSRFG (renderer/fsr.h): the HUD-less copy of this frame is scaled with the blit,
++	// so the frame keeps the blit when FSR's frame generation presents it.
++	const bool fsr_swapchain_owner = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
++	const auto filter_mode         = PresentFilterMode();
++	const bool filtered            = source != nullptr && !fsr_swapchain_owner &&
++	                      PresentFilterPolicy::UsesFilter(filter_mode, source_extent.width, source_extent.height,
++	                                                      m_extent.width, m_extent.height);
++	if (fsr_swapchain_owner) {
+ 		Fsr::SetPresentHudless(source != nullptr && !filtered ? source->hudless : 0);
+ 	}
++	if (source != nullptr) {
++		// Once per change: the scaling the picture actually takes to the window.
++		static uint64_t logged = 0;
++		const uint64_t  key    = (uint64_t {source_extent.width} << 48u) | (uint64_t {source_extent.height} << 32u) |
++		                     (uint64_t {m_extent.width} << 16u) | (uint64_t {m_extent.height} << 1u) | (filtered ? 1u : 0u);
++		if (key != logged) {
++			logged = key;
++			std::printf("Present: %ux%u -> %ux%u, %s\n", source_extent.width, source_extent.height, m_extent.width,
++			            m_extent.height,
++			            filtered ? PresentFilterPolicy::Name(filter_mode)
++			            : source_extent == m_extent ? "1:1 copy"
++			            : source_extent.width == 2u * m_extent.width && source_extent.height == 2u * m_extent.height
++			                ? "exact 2:1 blit"
++			                : "bilinear blit");
++			std::fflush(stdout);
++		}
++	}
+ 	if (filtered) {
+ 		if (source->view == nullptr) {
+ 			vk::ImageViewCreateInfo view {};
+@@ -1127,7 +1158,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 
+ 	if (filtered) {
+ 		m_filter.Record(m_window.graphic_ctx.device, vk_command, source->view, 0, source_extent,
+-		                m_image_views[m_image_index], m_format, m_extent);
++		                m_image_views[m_image_index], m_format, m_extent, vk::Rect2D {{0, 0}, m_extent},
++		                filter_mode == PresentFilterPolicy::Mode::Box);
+ 	} else if (source != nullptr) {
+ 		vk::ImageBlit region {};
+ 		region.srcSubresource.aspectMask     = vk::ImageAspectFlagBits::eColor;
+diff --git a/src/graphics/presentation/window/windowInternal.h b/src/graphics/presentation/window/windowInternal.h
+index 9159155..1fcec72 100644
+--- a/src/graphics/presentation/window/windowInternal.h
++++ b/src/graphics/presentation/window/windowInternal.h
+@@ -23,26 +23,25 @@ struct SurfaceCapabilities {
+ 	std::vector<vk::PresentModeKHR>   present_modes;
+ };
+ 
+-// KYTY_PRESENT_BOX_DOWNSCALE=1 (default off; BryanKAdams/KytyPS5 6b00e83): a linear blit that
+-// shrinks by less than 2x (a 4K frame in a maximized 2560x1369 window) reads texel pairs at uneven
+-// phases, so a per-pixel dither survives at up to half strength as a static diagonal beat.
+-// PresentFilter averages each target pixel over a two-texel box instead, which cancels one-texel
+-// patterns at any phase. An exact 2:1 blit already is that box, so it, 1:1 and upscales keep the
+-// blit; so do downscales beyond 2:1 (the presented frame has no mip chain here).
+-[[nodiscard]] bool PresentNeedsFilter(vk::Extent2D source, vk::Extent2D target) noexcept;
+-
++// ASTROHYBRID_PRESENT_FILTER=area|box|bilinear (presentFilterPolicy.h): a linear blit that shrinks
++// by a non-integer ratio (the 3840x2160 guest frame in a 2560x1440 or 3440x1440 window) weighs
++// texels unevenly, so a per-pixel dither survives as a static diagonal beat, and beyond 2:1 it skips
++// texels. PresentFilter averages each target pixel over the texels it covers instead (area), or over
++// at least a two-texel box (box, BryanKAdams/KytyPS5 6b00e83). 1:1, an exact 2:1 and upscales keep
++// the blit.
+ class PresentFilter final {
+ public:
+ 	PresentFilter()  = default;
+ 	~PresentFilter() = default;
+ 	KYTY_CLASS_NO_COPY(PresentFilter);
+ 
+-	// Draws level `level` (extent `source`, at most twice `target` on each axis) of `source_view`
+-	// over all of `target_view`. The source view is in eShaderReadOnlyOptimal; the target is in
++	// Draws level `level` (extent `source`) of `source_view` into `area` of `target_view` (extent
++	// `target`) with the area (box = false) or two-texel box filter. Outside `area` the target keeps
++	// its contents. The source view is in eShaderReadOnlyOptimal; the target is in
+ 	// eColorAttachmentOptimal.
+ 	void Record(vk::Device device, vk::CommandBuffer command, vk::ImageView source_view,
+ 	            uint32_t level, vk::Extent2D source, vk::ImageView target_view,
+-	            vk::Format target_format, vk::Extent2D target);
++	            vk::Format target_format, vk::Extent2D target, vk::Rect2D area, bool box);
+ 	void Release(vk::Device device);
+ 
+ private:
+diff --git a/tests/PresentFilterPolicyTests.cpp b/tests/PresentFilterPolicyTests.cpp
+new file mode 100644
+index 0000000..335ff89
+--- /dev/null
++++ b/tests/PresentFilterPolicyTests.cpp
+@@ -0,0 +1,130 @@
++#include "graphics/presentation/window/presentFilterPolicy.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++namespace {
++
++namespace P = Libs::Graphics::PresentFilterPolicy;
++
++void Check(bool value, const char* message) {
++	if (!value) {
++		std::fprintf(stderr, "PresentFilterPolicyTests: failed: %s\n", message);
++		std::abort();
++	}
++}
++
++void TestParse() {
++	Check(P::Parse(nullptr, nullptr).mode == P::Mode::Area, "default is area");
++	Check(P::Parse("", nullptr).mode == P::Mode::Area, "empty is area");
++	Check(P::Parse(nullptr, "1").mode == P::Mode::Box, "legacy KYTY_PRESENT_BOX_DOWNSCALE=1 is box");
++	Check(P::Parse(nullptr, "0").mode == P::Mode::Area, "legacy 0 keeps the default");
++	Check(P::Parse("bilinear", "1").mode == P::Mode::Bilinear, "the new switch wins over the legacy one");
++	Check(P::Parse("BLIT", nullptr).mode == P::Mode::Bilinear, "blit alias, case-insensitive");
++	Check(P::Parse("Box", nullptr).mode == P::Mode::Box, "box");
++	const auto bad = P::Parse("lanczos", nullptr);
++	Check(!bad.valid && bad.mode == P::Mode::Area, "unknown text is reported and falls back to area");
++}
++
++void TestUsesFilter() {
++	// The reference outputs from a 3840x2160 VideoOut buffer.
++	Check(P::UsesFilter(P::Mode::Area, 3840, 2160, 2560, 1440), "4K -> 1440p (1.5x) is filtered");
++	Check(P::UsesFilter(P::Mode::Area, 3840, 2160, 3440, 1440), "4K -> 3440x1440 is filtered");
++	Check(!P::UsesFilter(P::Mode::Area, 3840, 2160, 1920, 1080), "an exact 2:1 keeps the blit (same result)");
++	Check(!P::UsesFilter(P::Mode::Area, 3840, 2160, 3840, 2160), "1:1 keeps the blit");
++	Check(P::UsesFilter(P::Mode::Area, 3840, 2160, 1280, 720), "3x is filtered (the old filter stopped at 2x)");
++	Check(P::UsesFilter(P::Mode::Box, 3840, 2160, 1280, 720), "box covers more than 2x as well");
++	Check(!P::UsesFilter(P::Mode::Area, 3840, 2160, 5120, 2160), "upscales keep the blit");
++	Check(!P::UsesFilter(P::Mode::Bilinear, 3840, 2160, 2560, 1440), "bilinear never filters");
++	Check(!P::UsesFilter(P::Mode::Area, 3840, 2160, 0, 0), "a minimized swapchain is not filtered");
++}
++
++// Every weight set sums to one, and in area mode the coverage of each source texel, summed over
++// all target pixels, is the same: no texel is skipped or counted twice at any ratio.
++void TestAreaCoverage(uint32_t src, uint32_t dst) {
++	const float       s = static_cast<float>(src) / static_cast<float>(dst);
++	std::vector<double> coverage(src, 0.0);
++	for (uint32_t x = 0; x < dst; x++) {
++		const auto taps = P::AxisTaps(P::Mode::Area, (static_cast<float>(x) + 0.5f) * s, s);
++		double     sum  = 0.0;
++		for (int i = 0; i < taps.count; i++) {
++			sum += taps.weights[i];
++			const int t = taps.first + i;
++			if (taps.weights[i] > 5e-4f) { // float rounding (about one ulp at 3840) can leave a tail weight past the edge; the GPU clamps it
++				Check(t >= 0 && t < static_cast<int>(src), "area taps stay inside the source");
++				coverage[static_cast<size_t>(t)] += taps.weights[i];
++			}
++		}
++		Check(std::fabs(sum - 1.0) < 1e-4, "weights sum to one");
++	}
++	for (uint32_t t = 0; t < src; t++) {
++		if (std::fabs(coverage[t] - 1.0 / s) > 2e-3) {
++			std::fprintf(stderr, "PresentFilterPolicyTests: %u -> %u texel %u coverage %f, expected %f\n", src, dst,
++			             t, coverage[t], 1.0 / s);
++			std::abort();
++		}
++	}
++}
++
++// What the linear blit does instead (the defect the filter removes): at 1.5x it weighs texels
++// unevenly in a fixed 0.75 / 0.5 / 0.75 pattern (the static beat), and beyond 2x it skips texels.
++std::vector<double> BilinearCoverage(uint32_t src, uint32_t dst) {
++	const float         s = static_cast<float>(src) / static_cast<float>(dst);
++	std::vector<double> coverage(src, 0.0);
++	for (uint32_t x = 0; x < dst; x++) {
++		const auto taps = P::AxisTaps(P::Mode::Area, (static_cast<float>(x) + 0.5f) * s, 1.0f); // linear taps
++		for (int i = 0; i < taps.count; i++) {
++			const int t = taps.first + i;
++			if (t >= 0 && t < static_cast<int>(src)) {
++				coverage[static_cast<size_t>(t)] += taps.weights[i];
++			}
++		}
++	}
++	return coverage;
++}
++
++void TestBilinearDefects() {
++	const auto at15 = BilinearCoverage(3840, 2560);
++	double     lo = 1e9, hi = 0.0;
++	for (size_t t = 4; t + 4 < at15.size(); t++) {
++		lo = std::min(lo, at15[t]);
++		hi = std::max(hi, at15[t]);
++	}
++	Check(std::fabs(lo - 0.5) < 1e-3 && std::fabs(hi - 0.75) < 1e-3, "a linear blit at 1.5x weighs texels 0.5 to 0.75");
++	const auto at3     = BilinearCoverage(3840, 1280);
++	size_t     skipped = 0;
++	for (double c: at3) {
++		skipped += c < 1e-6 ? 1u : 0u;
++	}
++	Check(skipped * 3 >= at3.size() * 2 - 3, "a linear blit at 3x reads one texel in three");
++}
++
++void TestBoxFootprint() {
++	// At 1.5x the box spans two texels (the KYTY_PRESENT_BOX_DOWNSCALE filter), area spans 1.5.
++	const auto box  = P::AxisTaps(P::Mode::Box, 10.25f, 1.5f);
++	const auto area = P::AxisTaps(P::Mode::Area, 10.25f, 1.5f);
++	Check(box.count == 3 && area.count == 2, "footprints of box and area at 1.5x");
++	// Above 2x both use the pixel footprint.
++	const auto box3  = P::AxisTaps(P::Mode::Box, 31.5f, 3.0f);
++	const auto area3 = P::AxisTaps(P::Mode::Area, 31.5f, 3.0f);
++	Check(box3.count == area3.count && box3.first == area3.first, "box and area agree at 3x");
++}
++
++} // namespace
++
++int main() {
++	TestParse();
++	TestUsesFilter();
++	TestAreaCoverage(3840, 2560); // 1.5x
++	TestAreaCoverage(3840, 3440); // ultrawide width
++	TestAreaCoverage(2160, 1440); // 1.5x
++	TestAreaCoverage(3840, 1280); // 3x
++	TestAreaCoverage(2160, 1080); // 2x
++	TestAreaCoverage(3840, 1600); // 2.4x
++	TestBilinearDefects();
++	TestBoxFootprint();
++	std::printf("PresentFilterPolicyTests: passed\n");
++	return 0;
++}
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 7000005..9d76de3 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -58,6 +58,7 @@
+ #include "graphics/host_gpu/renderer/sync.h"
+ #include "graphics/host_gpu/syncEpoch.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/presentation/window/presentFilterPolicy.h"
+ #include "graphics/presentation/window/windowInternal.h"
+ #include "graphics/shader/recompiler/CodegenFingerprint.h"
+ #include "graphics/shader/recompiler/BvhReference.h"
+@@ -22403,9 +22404,11 @@ public:
+     std::printf("[gpu]     %-32s ok\n", name);
+   }
+ 
+-  // KYTY_PRESENT_BOX_DOWNSCALE (BryanKAdams/KytyPS5 6b00e83): the path choice, and a one-texel
+-  // checkerboard presented at 1.5:1. One linear blit keeps a quarter of the pattern as a beat;
+-  // PresentFilter's two-texel box cancels it.
++  // ASTROHYBRID_PRESENT_FILTER (presentFilterPolicy.h; box = KYTY_PRESENT_BOX_DOWNSCALE,
++  // BryanKAdams/KytyPS5 6b00e83): the path choice, and a one-texel checkerboard presented at 1.5:1.
++  // One linear blit keeps a quarter of the pattern as a beat; the area filter weighs every texel
++  // evenly and keeps less of it; PresentFilter's two-texel box cancels it. Also a picture drawn into
++  // a letterboxed area of a larger target.
+   void CheckPresentBoxDownscale() {
+     constexpr const char *name = "PresentBoxDownscale";
+     struct FilterCase {
+@@ -22416,13 +22419,21 @@ public:
+     constexpr FilterCase filter_cases[] = {
+         {{3840, 2160}, {2560, 1369}, true},  {{3840, 2160}, {1920, 1080}, false},
+         {{1920, 1080}, {2560, 1440}, false}, {{1920, 1080}, {1920, 1080}, false},
+-        {{1920, 1080}, {1280, 1080}, true},  {{3840, 2160}, {1280, 720}, false},
+-        {{1920, 1080}, {1920, 1000}, true},
++        {{1920, 1080}, {1280, 1080}, true},  {{3840, 2160}, {1280, 720}, true},
++        {{1920, 1080}, {1920, 1000}, true},  {{3840, 2160}, {3440, 1440}, true},
+     };
++    namespace Policy = PresentFilterPolicy;
+     for (const auto &c : filter_cases) {
+-      Require(name, "filter choice",
+-              PresentNeedsFilter(c.source, c.target) == c.expected,
+-              "presentation picked the wrong downscale path");
++      for (const auto mode : {Policy::Mode::Area, Policy::Mode::Box}) {
++        Require(name, "filter choice",
++                Policy::UsesFilter(mode, c.source.width, c.source.height, c.target.width,
++                                   c.target.height) == c.expected,
++                "presentation picked the wrong downscale path");
++      }
++      Require(name, "bilinear choice",
++              !Policy::UsesFilter(Policy::Mode::Bilinear, c.source.width, c.source.height,
++                                  c.target.width, c.target.height),
++              "ASTROHYBRID_PRESENT_FILTER=bilinear did not keep the blit");
+     }
+     constexpr u32 width = 192;
+     constexpr u32 height = 108;
+@@ -22435,18 +22446,22 @@ public:
+     }
+     // The red channel's largest distance from mid-grey, without the outermost pixels (both
+     // paths clamp to the edge texel there, which keeps part of the pattern).
+-    auto deviation_of = [&](const std::vector<u32> &pixels) {
++    // Optionally inside a letterboxed area of a wider image (`stride` pixels per row).
++    auto deviation_of = [&](const std::vector<u32> &pixels, u32 stride = near_target.width,
++                            u32 left = 0) {
+       int deviation = 0;
+       for (u32 y = 1; y + 1 < near_target.height; y++) {
+         for (u32 x = 1; x + 1 < near_target.width; x++) {
+-          const auto pixel = pixels[y * near_target.width + x];
++          const auto pixel = pixels[y * stride + left + x];
+           deviation = std::max(deviation,
+                                std::abs(static_cast<int>(pixel & 0xffu) - 128));
+         }
+       }
+       return deviation;
+     };
+-    auto present_near = [&](bool filter) {
++    enum class Path { Blit, Area, Box };
++    auto present_near = [&](Path path) {
++      const bool filter = path != Path::Blit;
+       auto source = CreateImage2D(name, width, height, vk::Format::eR8G8B8A8Unorm,
+                                   vk::ImageUsageFlagBits::eSampled, checker, 1,
+                                   filter ? vk::ImageLayout::eShaderReadOnlyOptimal
+@@ -22462,7 +22477,8 @@ public:
+       if (filter) {
+         present_filter.Record(m_device, cmd, source.view, 0, {width, height},
+                               destination.view, vk::Format::eR8G8B8A8Unorm,
+-                              near_target);
++                              near_target, vk::Rect2D{{0, 0}, near_target},
++                              path == Path::Box);
+       } else {
+         vk::ImageBlit region{};
+         region.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+@@ -22483,14 +22499,51 @@ public:
+       DestroyImage(&source);
+       return deviation_of(pixels);
+     };
+-    const auto near_blit = present_near(false);
+-    const auto near_filter = present_near(true);
+-    std::printf("[host]    %-32s 1.5:1 blit %d, filtered %d\n", name, near_blit,
+-                near_filter);
++    const auto near_blit = present_near(Path::Blit);
++    const auto near_area = present_near(Path::Area);
++    const auto near_filter = present_near(Path::Box);
++    std::printf("[host]    %-32s 1.5:1 blit %d, area %d, box %d\n", name, near_blit,
++                near_area, near_filter);
+     Require(name, "near fixture", near_blit >= 20,
+             "a single 1.5:1 linear blit no longer aliases the checkerboard");
+     Require(name, "near filter", near_filter <= 2,
+             "the presentation filter aliased a one-texel checkerboard");
++    Require(name, "near area", near_area < near_blit,
++            "the area filter kept as much of the checkerboard beat as the blit");
++
++    // Letterboxed: the picture drawn into a centred area of a wider target keeps the bars around
++    // it and filters like the full-target case.
++    constexpr u32 bar = 16;
++    const u32 wide_width = near_target.width + 2 * bar;
++    auto source = CreateImage2D(name, width, height, vk::Format::eR8G8B8A8Unorm,
++                                vk::ImageUsageFlagBits::eSampled, checker, 1,
++                                vk::ImageLayout::eShaderReadOnlyOptimal);
++    auto wide = CreateImage2D(
++        name, wide_width, near_target.height, vk::Format::eR8G8B8A8Unorm,
++        vk::ImageUsageFlagBits::eColorAttachment,
++        std::vector<u32>(static_cast<size_t>(wide_width) * near_target.height, 0xff0000ffu), 1,
++        vk::ImageLayout::eColorAttachmentOptimal);
++    PresentFilter present_filter;
++    auto cmd = BeginCommands(name, "letterboxed present");
++    present_filter.Record(m_device, cmd, source.view, 0, {width, height}, wide.view,
++                          vk::Format::eR8G8B8A8Unorm, {wide_width, near_target.height},
++                          vk::Rect2D{{static_cast<int32_t>(bar), 0}, near_target}, true);
++    EndSubmitAndFree(name, "letterboxed present", cmd);
++    present_filter.Release(m_device);
++    const auto pixels = ReadImage(name, &wide);
++    DestroyImage(&wide);
++    DestroyImage(&source);
++    bool bars_kept = true;
++    for (u32 y = 0; y < near_target.height; y++) {
++      for (u32 x = 0; x < bar; x++) {
++        bars_kept = bars_kept && pixels[y * wide_width + x] == 0xff0000ffu &&
++                    pixels[y * wide_width + wide_width - 1 - x] == 0xff0000ffu;
++      }
++    }
++    Require(name, "letterbox bars", bars_kept,
++            "the presentation filter wrote outside its picture area");
++    Require(name, "letterbox filter", deviation_of(pixels, wide_width, bar) <= 2,
++            "the picture area was not filtered like a full target");
+   }
+ 
+   void CheckSamplerBorderColors() {
+-- 
+2.56.1.windows.2
+

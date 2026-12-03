@@ -34,6 +34,18 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("ultrawide")]
         public bool Ultrawide { get; set; } = false;
 
+        // How the game's 3840x2160 picture is shrunk to a smaller window or screen
+        // (ASTROHYBRID_PRESENT_FILTER): 0 area (default), 1 bilinear (the earlier blit), 2 two-texel box.
+        [JsonPropertyName("presentFilter")]
+        public int PresentFilter { get; set; } = 0;
+
+        public static readonly string[] PresentFilterValues = { "area", "bilinear", "box" };
+
+        // The ASTROHYBRID_PRESENT_FILTER value; an out-of-range index is the default.
+        [JsonIgnore]
+        public string PresentFilterMode =>
+            PresentFilter >= 0 && PresentFilter < PresentFilterValues.Length ? PresentFilterValues[PresentFilter] : PresentFilterValues[0];
+
         [JsonPropertyName("realspeed")]
         public bool RealSpeed { get; set; } = true;
 
@@ -371,6 +383,7 @@ namespace AstroHybrid.App.Models
             NormalizeResolution();
             WindowSize = WindowSizeOptions.Normalize(WindowSize);
             if (Overlay < 0 || Overlay > 3) Overlay = 0;
+            if (PresentFilter < 0 || PresentFilter >= PresentFilterValues.Length) PresentFilter = 0;
             if (Upscale < 0 || Upscale > 3) Upscale = 0;   // 0 game's own, 1 NVIDIA DLSS, 2 AMD FSR, 3 Intel XeSS
             if (FrameGenMode < 0 || FrameGenMode > 4) FrameGenMode = 0;
             if (FrameGenTarget < 0 || FrameGenTarget > 6) FrameGenTarget = 2;
