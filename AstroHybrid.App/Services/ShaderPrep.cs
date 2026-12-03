@@ -159,5 +159,18 @@ namespace AstroHybrid.App.Services
         public static bool IsDone(string line) => line.StartsWith("Prepare shaders: done", StringComparison.Ordinal);
 
         public static bool IsNoList(string line) => line.StartsWith("Prepare shaders: no usable pipeline list", StringComparison.Ordinal);
+		
+		public static Dictionary<string, string> ParseEnvironment(IEnumerable<string> lines)
+		{
+			var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+			foreach (var line in lines)
+			{
+				var separator = line.IndexOf('=');
+				if (separator <= 0) continue;
+				environment[line.Substring(0, separator)] = line.Substring(separator + 1);
+			}
+			environment.Remove(PrintEnvironmentVariable);
+			return environment;
+		}
     }
 }
