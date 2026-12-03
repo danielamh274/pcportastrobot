@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 05:06:46 -0300
+Subject: [PATCH] fix(present): bound native swapchain image acquisition
+
+Add an opt-in 250 ms wait for native Vulkan image acquisition. When WSI cannot provide an image, complete the guest flip and retry acquisition on a later present without consuming the semaphore or recreating the swapchain.
+---
+ CMakeLists.txt                                |  6 +++
+ .../presentation/window/swapchain.cpp         | 41 ++++++++++++++++---
+ .../presentation/window/swapchainAcquire.h    | 23 +++++++++++
+ tests/SwapchainAcquireTests.cpp               | 20 +++++++++
+ 4 files changed, 84 insertions(+), 6 deletions(-)
+ create mode 100644 src/graphics/presentation/window/swapchainAcquire.h
+ create mode 100644 tests/SwapchainAcquireTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..64760b2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -842,6 +842,10 @@ add_executable(device_compat_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/DeviceCom
+ target_link_libraries(device_compat_tests Vulkan::Headers)
+ target_include_directories(device_compat_tests PRIVATE ${inc_headers})
+ 
++add_executable(swapchain_acquire_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SwapchainAcquireTests.cpp")
++target_link_libraries(swapchain_acquire_tests PRIVATE Vulkan::Headers)
++target_include_directories(swapchain_acquire_tests PRIVATE "${KYTY_SOURCE_DIR}")
++
+ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"
+ 	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
+@@ -1224,6 +1228,7 @@ if(BUILD_TESTING)
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-pressure-retirement-only)
+ 	add_test(NAME present_box_downscale
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-box-downscale-only)
++	add_test(NAME swapchain_acquire COMMAND $<TARGET_FILE:swapchain_acquire_tests>)
+ 	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
+ 	add_test(NAME image_gpu_keep_device
+ 	         COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-keep-only)
+@@ -2478,6 +2483,7 @@ if(BUILD_TESTING)
+ 		pipeline_list_tests
+ 		vram_budget_tests
+ 		device_compat_tests
++		swapchain_acquire_tests
+ 		shader_precompile_tests
+ 		shader_vertex_metadata_tests
+ 		resource_materialization_tests
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index 901a390..ca08552 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -2,6 +2,7 @@
+ #include "common/common.h"
+ #include "common/debugCounters.h"
+ #include "common/emulatorConfig.h"
++#include "common/liveSwitch.h"
+ #include "common/logging/log.h"
+ #include "common/profiler.h"
+ #include "common/threads.h"
+@@ -9,6 +10,7 @@
+ #include "gpu_blit_shaders/gpu_video_out_downscale_spv.h"
+ #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
+ #include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+@@ -19,11 +21,13 @@
+ #include "graphics/presentation/presenter.h"
+ #include "graphics/presentation/systemOverlay.h"
+ #include "graphics/presentation/videoOut.h"
++#include "graphics/presentation/window/swapchainAcquire.h"
+ #include "graphics/presentation/window/windowInternal.h"
+ 
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
++#include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+ #include <optional>
+@@ -269,7 +273,7 @@ void Presenter::Frame::Clear(CommandBuffer& command_buffer, const vk::ClearColor
+ 
+ class Swapchain final {
+ public:
+-	enum class Status : uint8_t { Success, Recreate, SurfaceLost, Minimized };
++	enum class Status : uint8_t { Success, Recreate, SurfaceLost, Minimized, ImageUnavailable };
+ 
+ 	explicit Swapchain(WindowContext& window): m_window(window) {}
+ 	~Swapchain();
+@@ -334,6 +338,7 @@ private:
+ 	PresentFilter                  m_filter; // KYTY_PRESENT_BOX_DOWNSCALE
+ 	uint32_t                       m_image_index         = static_cast<uint32_t>(-1);
+ 	uint32_t                       m_frame_index         = 0;
++	std::chrono::steady_clock::time_point m_next_acquire_timeout_log {};
+ };
+ 
+ struct Presenter::Impl {
+@@ -720,6 +725,10 @@ bool Swapchain::NeedsResize() const {
+ 	       m_window_extent.height != m_window.graphic_ctx.screen_height;
+ }
+ 
++// KYTY_PRESENT_ACQUIRE_TIMEOUT=1 (live, default off): bound native Vulkan image acquisition to
++// 250 ms. If WSI has no image, let the next guest flip retry without changing the swapchain.
++static Live::Switch g_present_acquire_timeout("KYTY_PRESENT_ACQUIRE_TIMEOUT", Live::ParseDefaultOff);
++
+ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
+ 	if (m_minimized || m_handle == nullptr) {
+ 		return Status::Minimized;
+@@ -729,15 +738,29 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
+ 		scheduler.Wait(m_frame_ticks[m_frame_index]);
+ 		m_frame_ticks[m_frame_index] = 0;
+ 	}
+-	m_image_index     = static_cast<uint32_t>(-1);
++	m_image_index = static_cast<uint32_t>(-1);
++	const bool fsr_swapchain = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
++	const bool bounded_acquire = g_present_acquire_timeout.On();
++	// FSR owns its swapchain and Streamline can intercept acquisition even when generation is paused.
++	const bool provider_managed = fsr_swapchain || (bounded_acquire && FrameGen::Loaded());
++	const auto timeout = SwapchainAcquire::TimeoutNs(bounded_acquire, provider_managed);
+ 	const auto result =
+-	    Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle))
++	    fsr_swapchain
+ 	        ? static_cast<vk::Result>(Fsr::AcquireNextImage(
+-	              static_cast<VkSwapchainKHR>(m_handle), std::numeric_limits<uint64_t>::max(),
++	              static_cast<VkSwapchainKHR>(m_handle), timeout,
+ 	              static_cast<VkSemaphore>(m_image_acquired[m_frame_index]), VK_NULL_HANDLE, &m_image_index))
+ 	        : m_window.graphic_ctx.device.acquireNextImageKHR(
+-	              m_handle, std::numeric_limits<uint64_t>::max(), m_image_acquired[m_frame_index], nullptr,
+-	              &m_image_index);
++	              m_handle, timeout, m_image_acquired[m_frame_index], nullptr, &m_image_index);
++	if (SwapchainAcquire::ImageUnavailable(static_cast<VkResult>(result), timeout)) {
++		const auto now = std::chrono::steady_clock::now();
++		if (now >= m_next_acquire_timeout_log) {
++			m_next_acquire_timeout_log = now + std::chrono::seconds(5);
++			Log::WriteToConsoleAndLog(fmt::format(
++			    "Vulkan swapchain image unavailable after acquire wait ({}, minimized={})\n",
++			    vk::to_string(result), m_window.minimized.load(std::memory_order_acquire)));
++		}
++		return Status::ImageUnavailable;
++	}
+ 	switch (result) {
+ 		case vk::Result::eSuccess: break;
+ 		case vk::Result::eSuboptimalKHR:
+@@ -1436,6 +1459,12 @@ void Presenter::Impl::Present() {
+ 	}
+ 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
+ 		auto status = swapchain.AcquireNextImage(present_scheduler);
++		if (status == Swapchain::Status::ImageUnavailable) {
++			// No image was acquired and no acquire semaphore was signaled. Keep the frame slot,
++			// swapchain and guest flip completion intact so the next flip can retry acquisition.
++			Common::DebugCounters::Add(Common::DebugCounters::Counter::DroppedPresents);
++			return;
++		}
+ 		if (status == Swapchain::Status::Minimized) {
+ 			return;
+ 		}
+diff --git a/src/graphics/presentation/window/swapchainAcquire.h b/src/graphics/presentation/window/swapchainAcquire.h
+new file mode 100644
+index 0000000..0b57f31
+--- /dev/null
++++ b/src/graphics/presentation/window/swapchainAcquire.h
+@@ -0,0 +1,23 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_SWAPCHAINACQUIRE_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_SWAPCHAINACQUIRE_H_
++
++#include <cstdint>
++#include <limits>
++#include <vulkan/vulkan_core.h>
++
++namespace Libs::Graphics::SwapchainAcquire {
++
++inline constexpr uint64_t Unlimited = std::numeric_limits<uint64_t>::max();
++inline constexpr uint64_t BoundedTimeoutNs = 250'000'000;
++
++[[nodiscard]] constexpr uint64_t TimeoutNs(bool enabled, bool provider_managed) noexcept {
++	return enabled && !provider_managed ? BoundedTimeoutNs : Unlimited;
++}
++
++[[nodiscard]] constexpr bool ImageUnavailable(VkResult result, uint64_t timeout) noexcept {
++	return timeout != Unlimited && (result == VK_TIMEOUT || result == VK_NOT_READY);
++}
++
++} // namespace Libs::Graphics::SwapchainAcquire
++
++#endif
+diff --git a/tests/SwapchainAcquireTests.cpp b/tests/SwapchainAcquireTests.cpp
+new file mode 100644
+index 0000000..49727fb
+--- /dev/null
++++ b/tests/SwapchainAcquireTests.cpp
+@@ -0,0 +1,20 @@
++#include "graphics/presentation/window/swapchainAcquire.h"
++
++using namespace Libs::Graphics::SwapchainAcquire;
++
++static_assert(TimeoutNs(false, false) == UINT64_MAX);
++static_assert(TimeoutNs(true, true) == UINT64_MAX);
++static_assert(TimeoutNs(true, false) == 250'000'000);
++
++static_assert(ImageUnavailable(VK_TIMEOUT, BoundedTimeoutNs));
++static_assert(ImageUnavailable(VK_NOT_READY, BoundedTimeoutNs));
++static_assert(!ImageUnavailable(VK_TIMEOUT, Unlimited));
++static_assert(!ImageUnavailable(VK_NOT_READY, Unlimited));
++
++static_assert(!ImageUnavailable(VK_SUCCESS, BoundedTimeoutNs));
++static_assert(!ImageUnavailable(VK_SUBOPTIMAL_KHR, BoundedTimeoutNs));
++static_assert(!ImageUnavailable(VK_ERROR_OUT_OF_DATE_KHR, BoundedTimeoutNs));
++static_assert(!ImageUnavailable(VK_ERROR_SURFACE_LOST_KHR, BoundedTimeoutNs));
++static_assert(!ImageUnavailable(VK_ERROR_DEVICE_LOST, BoundedTimeoutNs));
++
++int main() {}
+-- 
+2.56.1.windows.2
+
