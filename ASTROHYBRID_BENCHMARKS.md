@@ -54,7 +54,9 @@
 
 ## Proton gameplay on the i9-14900K and RTX 5080
 
-Core i9-14900K, GeForce RTX 5080, NVIDIA 620.73.04, GE-Proton11-12. Both arms used AstroHybrid v1.2.33, the same `AstroBot-NonRT-SoftAssert.exe` and title revision 01.019.000, 3840 × 2160 fullscreen output, Mailbox presentation at the default 60 Hz virtual vblank, DLSS Quality, faster lighting, Reflex, and 100% game speed. DLSS and FSR frame generation were disabled. Both arms used the normal release presets and a warm pipeline cache. Toolchain builds and fixture tests ran separately from gameplay.
+Core i9-14900K, GeForce RTX 5080, NVIDIA 620.73.04, GE-Proton11-12. Both arms used AstroHybrid v1.2.33, the same `AstroBot-NonRT-SoftAssert.exe` and title revision 01.019.000, 3840 × 2160 fullscreen output, Mailbox presentation at the default 60 Hz virtual vblank, DLSS Super Resolution with the Quality model family and game-selected dynamic resolution, faster lighting, Reflex, and 100% game speed. DLSS and FSR frame generation were disabled. Both arms used the normal release presets and a warm pipeline cache. Toolchain builds and fixture tests ran separately from gameplay.
+
+During Sky Garden, the DLSS log sampled 1920 × 1080 input and 2432 × 1368 output on the control. The patched renderer sampled 2432 × 1368 input and 2432 × 1368 or 3840 × 2160 output. Each ten-second log entry records the most recent temporal pass dimensions.
 
 The paired arms used the pinned Kyty renderer built with LLVM 22.1.3, Windows SDK and the release profile, and the pinned AnyPS5 libc built with WinLibs GCC 15.2.0 r7. Each run started from the same save. A renderer acknowledgement recorded a timestamp on the same clock as the native guest-flip CSV at each route boundary.
 
@@ -74,6 +76,17 @@ Before the cap fix, three uncapped pairs with the same CP and filesystem changes
 The first 30 seconds of the uncapped opening ship averaged 20.7 FPS on the control and 46.6 FPS on the patched build. The level-start acknowledgement arrived 162 and 59 seconds after the renderer clock started, respectively. That loading time is excluded from gameplay FPS.
 
 Both capped on-foot replays held at least 59.9 FPS in every ten-second window. The fly-in and the opening ship still fall below 60 native FPS in sustained windows. One patched capped ship replay included a 717 ms frame in its first second. A separately instrumented fly-in identified roughly 2,900–3,100 draws per frame in the main five-color pass, with buffer rebinding and descriptor work on the renderer CPU. The slow opening starfield still issues frequent missing-file probes under Wine. Detailed profiles ran outside the comparisons above.
+
+### Additional level openings at the 60 FPS cap
+
+These runs used the patched renderer and libc from the combined comparison above. Each run booted from the same private save, applied timed controller input after landing, and captured the character's position before and after the measured window. The local near-60 target calls for a mean of at least 58 FPS and at least 57 FPS in every complete ten-second window. The frame interval statistics expose shorter hitches.
+
+| Section | Boots | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | 1% low FPS | Intervals >33.3 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Creamy Canyon, snowy approach to the sprinkle-covered platform | 1 | 60.0 | 59.9 | 17.1 | 58.2 | 0 / 1,144 |
+| Turtles in Trash, first turtle shell to the footballs on the beach | 1 | 59.3 | 58.5 | 17.2 | 27.3 | 3 / 1,129 |
+
+The Creamy Canyon route began 26 seconds after the named level start and the Turtles in Trash route began after 28 seconds. The controller replay lasted 18 seconds, followed by one neutral second before the end acknowledgement. Each opening is a single traversal. The rest of each level remains unmeasured.
 
 ### Replaying these routes
 
