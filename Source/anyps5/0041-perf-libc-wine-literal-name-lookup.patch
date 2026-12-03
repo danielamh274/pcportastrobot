@@ -1,25 +1,29 @@
-From 7cefc8a62dc4181327b5229ff308eed74bdd6dd3 Mon Sep 17 00:00:00 2001
+From db184eea1a0c14365dd994123521c5ea3cbb5cf2 Mon Sep 17 00:00:00 2001
 From: AstroHybrid contributors <noreply@localhost>
-Date: Wed, 02 Dec 2026 23:07:00 -0800
+Date: Wed, 02 Dec 2026 23:26:06 -0800
 Subject: [PATCH] perf(libc): avoid repeated directory scans for literal names on Wine
 
-Resolve ordinary ASCII names through a filtered Wine directory query and
-retain every actual case match. A complete negative result can skip
-redundant host path probes after a missing leaf. Keep the existing walk
-for special names, module-stem searches, and unsupported queries.
+Keep the direct Win32 lookup first. After a missing ordinary ASCII leaf,
+use a filtered Wine directory query. A module prefix miss can stand in
+for two literal misses; prefix hits and query failures fall back to the
+literal checks. Before returning a module miss, corroborate absence with
+the existing exact stat of the relinked sibling.
 
-Keep each search fresh for mutable directories. Set
-APS5_WINE_LITERAL_NAMES=0 to use the previous path for comparison. Cover
-live mutations, literal masks, relinked modules, and case collisions,
-with two synthetic directory sizes for benchmarking.
+Keep the existing lookup for special names, trailing dot or space parents,
+unsupported queries, and exact-spelling results that may hide case
+collisions. Leave searches fresh for mutable directories. Use
+APS5_WINE_LITERAL_NAMES=0 to restore the previous path.
+
+Exercise live changes, relinked modules, case collisions, and parent
+normalization, with two synthetic directory sizes for benchmarking.
 
 ---
- core/libs/prx/libc/src/General.cpp | 111 +++++++++++++++++++++++++++++++++
- core/libs/tests/GuestPathCase.cpp  |  84 ++++++++++++++++++++++++-
- 2 files changed, 193 insertions(+), 2 deletions(-)
+ core/libs/prx/libc/src/General.cpp | 140 +++++++++++++++++++++++++++++++++
+ core/libs/tests/GuestPathCase.cpp  | 113 +++++++++++++++++++++++++-
+ 2 files changed, 251 insertions(+), 2 deletions(-)
 
 diff --git a/core/libs/prx/libc/src/General.cpp b/core/libs/prx/libc/src/General.cpp
-index 21c5e36..e4ac5d2 100644
+index 21c5e363ceaa3b9ed4854ef969ddba7935b03429..d89739f3b49e8ce80b569cc52fda33c0750b4ca6 100644
 --- a/core/libs/prx/libc/src/General.cpp
 +++ b/core/libs/prx/libc/src/General.cpp
 @@ -2,6 +2,7 @@
@@ -38,7 +42,7 @@ index 21c5e36..e4ac5d2 100644
  #include <io.h>
  #else
  #include <ctime>
-@@ -194,6 +196,96 @@ bool SameRelinkedStem(std::string_view filename, std::string_view name) {
+@@ -194,6 +196,111 @@ bool SameRelinkedStem(std::string_view filename, std::string_view name) {
  }
  
  #ifdef _WIN32
@@ -63,20 +67,31 @@ index 21c5e36..e4ac5d2 100644
 +    });
 +}
 +
++bool WineLiteralParent(const std::filesystem::path& parent) {
++    // DOS normalization trims all trailing spaces and dots from a standalone path.
++    // The same component can retain those characters when followed by the leaf.
++    const auto name = parent.filename().native();
++    return name.empty() || (name.back() != L' ' && name.back() != L'.');
++}
++
 +struct WineNameRecord {
 +    ULONG nextOffset;
 +    ULONG fileIndex;
 +    ULONG nameLength;
 +};
 +
++enum class WineNameQueryMode { Literal, Prefix };
++
 +bool QueryWineName(QueryDirectory query, const std::filesystem::path& directory, NameMatch& match,
-+    bool& foundNativeName) {
++    bool& foundNativeName, WineNameQueryMode mode = WineNameQueryMode::Literal) {
 +    const auto handle = CreateFileW(directory.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE,
 +        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
 +        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
 +    if (handle == INVALID_HANDLE_VALUE) return false;
 +    const std::unique_ptr<void, decltype(&CloseHandle)> owner(handle, &CloseHandle);
 +    auto maskText = std::filesystem::path(match.name).wstring();
++    const bool prefix = mode == WineNameQueryMode::Prefix;
++    if (prefix) maskText += L'*';
 +    const auto bytes = maskText.size() * sizeof(WCHAR);
 +    if (bytes > std::numeric_limits<USHORT>::max() - sizeof(WCHAR)) return false;
 +    UNICODE_STRING mask{static_cast<USHORT>(bytes), static_cast<USHORT>(bytes + sizeof(WCHAR)), maskText.data()};
@@ -85,12 +100,12 @@ index 21c5e36..e4ac5d2 100644
 +    constexpr ULONG noMoreFiles = 0x80000006;
 +    constexpr ULONG noSuchFile = 0xC000000F;
 +    constexpr auto headerSize = sizeof(WineNameRecord);
-+    // FindFirstFileExW's literal path closes the search after a small first batch. The
-+    // NT query can report every case variant even on a Linux directory with collisions.
++    // Read every batch for a literal search. Wine can still shortcut an exact
++    // spelling to a single stat result; the caller checks for that separately.
 +    for (bool first = true;; first = false) {
 +        IO_STATUS_BLOCK io{};
 +        const auto status = static_cast<ULONG>(query(handle, nullptr, nullptr, nullptr, &io,
-+            data.data(), static_cast<ULONG>(data.size()), namesInformation, FALSE,
++            data.data(), static_cast<ULONG>(data.size()), namesInformation, prefix ? TRUE : FALSE,
 +            first ? &mask : nullptr, first));
 +        if (status == noMoreFiles || (first && status == noSuchFile)) return true;
 +        if (status != 0 || io.Information < headerSize || io.Information > data.size()) return false;
@@ -103,6 +118,7 @@ index 21c5e36..e4ac5d2 100644
 +                record.nameLength % sizeof(WCHAR) != 0)
 +                return false;
 +            foundNativeName = true; // Windows may also match a short-name alias.
++            if (prefix) return true;
 +            std::wstring fileName(record.nameLength / sizeof(WCHAR), L'\0');
 +            std::memcpy(fileName.data(), data.data() + offset + headerSize, record.nameLength);
 +            const std::filesystem::path filename(fileName);
@@ -127,6 +143,9 @@ index 21c5e36..e4ac5d2 100644
 +    for (auto& name : results) {
 +        bool foundNativeName = false;
 +        if (!QueryWineName(query, directory, name, foundNativeName)) return false;
++        // Wine's exact-name stat shortcut can omit case variants on a
++        // case-sensitive host. Keep the original ambiguity check for that hit.
++        if (name.path && name.path->filename().string() == name.name) return false;
 +    }
 +    std::move(results.begin(), results.end(), names.begin());
 +    return true;
@@ -135,7 +154,7 @@ index 21c5e36..e4ac5d2 100644
  bool CaseInsensitiveDirectoryWindows(const std::filesystem::path& directory) {
      const auto handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-@@ -231,6 +323,7 @@ std::error_code MatchNamesWindows(const std::filesystem::path& directory, std::s
+@@ -231,6 +338,7 @@ std::error_code MatchNamesWindows(const std::filesystem::path& directory, std::s
  
  std::error_code MatchNames(const std::filesystem::path& directory, std::span<NameMatch> names) {
  #ifdef _WIN32
@@ -143,7 +162,7 @@ index 21c5e36..e4ac5d2 100644
      bool stem = false;
      for (const auto& name : names) stem = stem || name.stem;
      if (!stem && CaseInsensitiveDirectoryWindows(directory)) return MatchNamesWindows(directory, names);
-@@ -302,6 +395,24 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
+@@ -302,6 +410,38 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
      if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return direct;
      const auto failure = GetLastError();
      const bool missing = attributes == INVALID_FILE_ATTRIBUTES && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND);
@@ -152,16 +171,30 @@ index 21c5e36..e4ac5d2 100644
 +        // leaf name avoids repeating Wine's case-insensitive fallback in symlink_status.
 +        // Leave create/open/error handling to the caller and retain the existing resolver
 +        // for matched names, alternate short names, and unrecognized filesystem behavior.
-+        if (const auto query = WineDirectoryQuery()) {
-+            const auto parent = direct.parent_path();
++        const auto parent = direct.parent_path();
++        if (const auto query = WineDirectoryQuery(); query && WineLiteralParent(parent)) {
 +            NameMatch name{relative.back()};
 +            bool foundNativeName = false;
-+            if (QueryWineName(query, parent, name, foundNativeName) && !foundNativeName) {
-+                if (!module) return direct;
-+                NameMatch relinked{RelinkedModuleName(direct).filename().string()};
-+                if (WineLiteralName(relinked.name) &&
-+                    QueryWineName(query, parent, relinked, foundNativeName) && !foundNativeName)
-+                    return direct;
++            if (!module) {
++                if (QueryWineName(query, parent, name, foundNativeName) && !foundNativeName) return direct;
++            } else {
++                const auto alternate = RelinkedModuleName(direct);
++                NameMatch relinked{alternate.filename().string()};
++                // Both names match leaf*. A prefix hit or failed query needs the
++                // literal checks because another file can share the prefix.
++                bool absent = QueryWineName(query, parent, name, foundNativeName, WineNameQueryMode::Prefix) &&
++                    !foundNativeName;
++                if (!absent) {
++                    foundNativeName = false;
++                    absent = QueryWineName(query, parent, name, foundNativeName) && !foundNativeName &&
++                        WineLiteralName(relinked.name) &&
++                        QueryWineName(query, parent, relinked, foundNativeName) && !foundNativeName;
++                }
++                // Wine can report a partial directory read as a completed scan.
++                // Preserve the original direct test for the relinked sibling.
++                std::error_code exactError;
++                if (absent && !std::filesystem::is_regular_file(alternate, exactError) &&
++                    (!exactError || exactError == std::errc::no_such_file_or_directory)) return direct;
 +            }
 +        }
 +    }
@@ -169,7 +202,7 @@ index 21c5e36..e4ac5d2 100644
      for (auto last = relative.end(); last != relative.begin();) {
          const auto parent = Child(root, JoinNames(std::vector<std::string>(relative.begin(), std::prev(last))));
 diff --git a/core/libs/tests/GuestPathCase.cpp b/core/libs/tests/GuestPathCase.cpp
-index 675bd28..246e73a 100644
+index 675bd28809948449248d69fc4dbe3e4e1ad65f03..e2179849cc253ae82836a694452347e4905d0d06 100644
 --- a/core/libs/tests/GuestPathCase.cpp
 +++ b/core/libs/tests/GuestPathCase.cpp
 @@ -9,6 +9,7 @@
@@ -180,7 +213,7 @@ index 675bd28..246e73a 100644
  
  static void Require(bool value) { if (!value) std::abort(); }
  
-@@ -20,7 +21,83 @@ static void CheckRead(const std::string& path, char expected) {
+@@ -20,7 +21,111 @@ static void CheckRead(const std::string& path, char expected) {
      Require(sceKernelClose(fd) == 0);
  }
  
@@ -213,16 +246,38 @@ index 675bd28..246e73a 100644
 +    Require(RelinkedModulePath_nid_no_patch(moduleDir / "lOoKuP.prx") == moduleDir / "lOoKuP.prx");
 +}
 +
++static void CheckModulePrefixes(const std::filesystem::path& directory) {
++    const auto modules = directory / "PrefixModules";
++    Require(std::filesystem::create_directory(modules));
++    { std::ofstream file(modules / "Sibling.prx.backup"); file << 'b'; }
++    { std::ofstream file(modules / "Lookup.prx.backup"); file << 'b'; }
++    { std::ofstream file(modules / "Lookup.prx.guest.prx"); file << 'r'; }
++    { std::ofstream file(modules / "plain.prx"); file << 'p'; }
++    { std::ofstream file(modules / "plain.prx.guest.prx"); file << 'r'; }
++
++    CheckMiss("PrefixModules/Sibling.prx");
++    CheckRead("PrefixModules/Lookup.prx", 'r');
++    CheckRead("PrefixModules/lOoKuP.prx", 'r');
++    CheckRead("PrefixModules/plain.prx", 'p');
++
++    AddPathAlias_nid_no_patch("prefix-module-mount", modules.string().c_str());
++    CheckRead("/PREFIX-MODULE-MOUNT/lookup.prx", 'r');
++    CheckMiss("/prefix-module-mount/Sibling.prx");
++    RemovePathAlias_nid_no_patch("prefix-module-mount");
++}
++
 +static void CheckCollision(const std::filesystem::path& directory) {
 +    const auto first = directory / "prx" / "Alpha.prx.guest.prx";
 +    const auto second = directory / "prx" / "ALPHA.PRX.GUEST.PRX";
 +    Require(std::filesystem::is_regular_file(first));
 +    Require(std::filesystem::is_regular_file(second));
 +    Require(!std::filesystem::equivalent(first, second));
-+    bool ambiguous = false;
-+    try { (void)RelinkedModulePath_nid_no_patch(directory / "aLpHa.prx"); }
-+    catch (const std::runtime_error&) { ambiguous = true; }
-+    Require(ambiguous);
++    for (const char* name : {"aLpHa.prx", "Alpha.prx"}) {
++        bool ambiguous = false;
++        try { (void)RelinkedModulePath_nid_no_patch(directory / name); }
++        catch (const std::runtime_error&) { ambiguous = true; }
++        Require(ambiguous);
++    }
 +    Require(RelinkedModulePath_nid_no_patch(directory / "Exact.prx") == directory / "Exact.prx.guest.prx");
 +}
 +
@@ -255,6 +310,12 @@ index 675bd28..246e73a 100644
 +}
 +
 +int main(int argc, char** argv) {
++    if (argc == 2 && std::string_view(argv[1]) == "--parent-normalization-fixture") {
++        // Run inside an externally seeded directory with empty "Pack" and
++        // "Pack /Leaf.prx.guest.prx" containing 'm'. The leaf itself is absent.
++        CheckRead("/Pack /Leaf.prx", 'm');
++        return 0;
++    }
 +    if (argc == 3 && std::string_view(argv[1]) == "--collision-fixture") {
 +        CheckCollision(std::filesystem::path(argv[2]));
 +        return 0;
@@ -265,13 +326,14 @@ index 675bd28..246e73a 100644
      const auto host = std::filesystem::canonical(std::filesystem::current_path());
      const auto name = "AnyPS5-Case-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
      const auto directory = host / name;
-@@ -47,7 +124,10 @@ int main() {
+@@ -47,7 +152,11 @@ int main() {
      Require(sceKernelOpen("data/nested/NEW.dat", SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL | SCE_KERNEL_O_WRONLY, 0600) == static_cast<int>(0x80020011u));
      Require(rename_nid_postfix("DATA/NESTED/new.dat", "data/nested/Moved.DAT") == 0);
      Require(remove_nid_postfix("DATA/NESTED/moved.dat") == 0);
 -    Require(sceKernelOpen("data/nested/missing", SCE_KERNEL_O_RDONLY, 0) == static_cast<int>(0x80020002u));
 +    CheckMiss("data/nested/missing");
 +    CheckLiveNames(directory);
++    CheckModulePrefixes(directory);
 +    if (benchmark) Benchmark(directory, 1024, 200);
 +    if (benchmarkLarge) Benchmark(directory, 12288, 40);
      AddPathAlias_nid_no_patch("case-mount", (directory / "Data").string().c_str());
