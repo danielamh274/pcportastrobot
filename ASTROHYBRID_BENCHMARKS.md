@@ -99,7 +99,16 @@ We also compared two storage layouts with the same 0042 libraries, renderer, pri
 | All assets loose | 56.2 | 37.9 | 49.99 | 19.8 |
 | One asset directory archived | 58.4 | 51.1 | 33.36 | 28.4 |
 
-The first pair ran loose then archived. Both passed the external shader-compilation check. The indexed stage still fell below the 57 FPS ten-second target. The PR's default installation uses the original storage layout.
+The first pair ran loose then archived. Both passed the external shader-compilation check. The indexed stage still fell below the 57 FPS ten-second target. The PR's default installation uses the original storage layout. A second archived boot measured 58.5 FPS, with 51.8 FPS in its slowest ten seconds.
+
+A separate pair extended the archive to seven `odx` directories that the game searched during the opening. They sit under `data/prein/bg`, `characters`, `common`, `effects`, `proto`, `text` and `ui`. The 20,024 verified source files totaled 58,982,627 bytes and produced a 9,178,807-byte archive. All other assets remained loose. Both arms used the same 0042 runtime, controller input and warm cache seed. The game read from the archive during the scored minute. Both endpoint captures show the alien and saucer.
+
+| Opening ship, first 60 seconds | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | 1% low FPS |
+| --- | ---: | ---: | ---: | ---: |
+| Fully loose control for seven-directory trial | 55.5 | 34.0 | 50.01 | 14.3 |
+| Seven asset directories archived | **59.8** | **59.4** | **16.87** | **45.8** |
+
+The indexed stage delivered 3,597 native flips over 60.106 seconds and passed both near-60 thresholds on this boot. The start acknowledgement occurred 11.13 seconds after the renderer clock started. The loading interval falls outside the first-minute score. The fully loose control and indexed replay both passed the external shader-compilation check.
 
 ### Additional level openings at the 60 FPS cap
 
@@ -142,7 +151,7 @@ One replay started inside the cave with the chicken equipped and entered the out
 
 A second cave-exit input sequence steered farther left during descent and landed Astro on the first board's solid face. On the current PR renderer with the 0042 guest libraries, this took 11.54 seconds at **59.9 mean native FPS** and a **59.8 FPS** ten-second floor, with 17.09 ms p99, a 50.7 FPS 1% low and one interval over 33.3 ms out of 690. A scout sampled Astro standing on the rotating board from 11.15 through 12.20 seconds, then boosting off it toward the higher red ledge. The direct checkpoint-side and upper-board routes start farther along the tower.
 
-A separate private start placed the equipped character on the upper red shelf below the last rotating boards with the post-cave regions active. During a 14.31-second replay of repeated boosts, the PR build delivered 858 native flips at **60.0 mean FPS** and **59.8 FPS** in the slowest ten seconds. P99 was 17.23 ms, the 1% low was 52.4 FPS, and all 857 complete intervals were under 33.3 ms. The end capture shows an impact beside the shelf enemy. The timed sample covers this upper-board area. Landing on the final board still needs separate evidence. A subsequent scout continued from the cave with a private prequeued controller timeline. Astro landed on the first board, jumped to the higher red shelf, then reached the final checkpoint’s patterned floor. The checkpoint turned blue at 17.3 seconds and stayed blue through the following boost toward the last boards.
+A separate private start placed the equipped character on the upper red shelf below the last rotating boards with the post-cave regions active. During a 14.31-second replay of repeated boosts, the PR build delivered 858 native flips at **60.0 mean FPS** and **59.8 FPS** in the slowest ten seconds. P99 was 17.23 ms, the 1% low was 52.4 FPS, and all 857 complete intervals were under 33.3 ms. The end capture shows an impact beside the shelf enemy. The timed sample covers this upper-board area. Landing on the final board still needs separate evidence. A subsequent scout continued from the cave with a private prequeued controller timeline. Astro landed on the first board, jumped to the higher red shelf, then reached the final checkpoint’s patterned floor. The checkpoint turned blue at 17.3 seconds and stayed blue through the following boost toward the last boards. A fresh boot measured the route from the cave exit to the activated checkpoint with the same private analog controller build. Astro finished on the patterned floor beside the blue marker. The renderer delivered 1,055 native flips in 17.58 seconds at **60.0 mean FPS**. The slowest ten seconds held **59.9 FPS**, p99 was 17.04 ms, the 1% low was 58.2 FPS, and the longest complete interval was 17.35 ms. All capture work fell outside the timed section.
 
 A 14.55-second Dashing Dillo replay approached the second spiked disk in reverse, from the safe green triangle beyond the pair of disks. That run delivered 873 native flips at 60.0 FPS. The slowest ten seconds held 59.9 FPS, p99 was 16.8 ms, and all 872 complete intervals were under 33.3 ms. The electrified crossing ahead of the endpoint needs separate coverage.
 
