@@ -8,6 +8,9 @@ import tempfile
 import time
 
 
+TOWER_ROUTE = "trapped-in-time-first-board-01"
+
+
 # Each row contains the offset, hold time (both in ms), button mask and left stick X/Y.
 # Rows may include right stick X/Y. Omitted axes default to 128 (centered).
 ROUTES = {
@@ -75,6 +78,21 @@ ROUTES = {
         (12760, 680, 16384, 36, 16),
         (13440, 820, 0, 128, 128),
     ),
+    TOWER_ROUTE: (
+        (400, 640, 0, 78, 158),
+        (3300, 480, 16384, 22, 94),
+        (3780, 420, 0, 36, 108),
+        (5050, 260, 0, 69, 124),
+        (5850, 410, 512, 128, 128),
+        (6260, 700, 512, 0, 48),
+        (6960, 620, 0, 0, 48),
+        (8350, 210, 32768, 12, 150),
+        (8560, 1080, 0, 9, 159),
+        (9640, 250, 0, 0, 108),
+        (9950, 720, 512, 128, 128),
+        (10670, 500, 0, 0, 116),
+        (11300, 200, 0, 128, 128),
+    ),
     # Chewy uses the recorded submission offsets, rounded to the nearest ms.
     "mighty-chewy-roof-01": (
         (0, 2170, 0, 128, 13),
@@ -102,8 +120,10 @@ LEVELS = {
     "encore-shelf-01": ("cymbal_party_land", 2),
     "dashing-dillo-wedge-01": ("symbol_challenge_triangle3", 0),
     "mighty-chewy-roof-01": ("enemy_gorilla", 0),
+    TOWER_ROUTE: ("rocket_hourglass", 0),
 }
 REGIONAL_TAIL_MS = {
+    TOWER_ROUTE: 0,
     "dashing-dillo-wedge-01": 100,
     "mighty-chewy-roof-01": 350,
 }
@@ -111,6 +131,9 @@ ENCORE_LANDING = (
     b"PLAY: SubLevelLocator sublevel_locator_space_area "
     b"[92CCA390-43F2-BF0C-1DD5-CBAC08D957A3], state changed 7->3"
 )
+TOWER_CAVE = b"PLAY: SubLevelLocator sublevel_locator [71BC5D5E-4095-C726-93D4-F597AC679027], "
+TOWER_SUSPENSION = TOWER_CAVE + b"state changed 7->6"
+TOWER_HANDOFF_MS = 2950
 SECOND = 1_000_000_000
 LEVEL_START = b"GAME: Level has started: "
 
@@ -175,46 +198,109 @@ def open_log(path):
     raise RuntimeError(f"timed out waiting for run log: {path}")
 
 
-def wait_log(stream, expected, timeout, *, prefix=False, guard_level=False):
-    info = os.fstat(stream.fileno())
-    path = Path(stream.name)
-    deadline = time.monotonic_ns() + timeout * SECOND
-    while time.monotonic_ns() < deadline:
-        position = stream.tell()
-        current = path.stat()
-        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino) or current.st_size < position:
-            raise RuntimeError(f"run log replaced or truncated: {path}")
-        line = stream.readline()
+class RunLog:
+    def __init__(self, stream):
+        self.stream = stream
+        self.path = Path(stream.name)
+        info = os.fstat(stream.fileno())
+        self.identity = info.st_dev, info.st_ino
+        self.size = info.st_size
+
+    def extent(self):
+        try:
+            current = self.path.stat()
+        except FileNotFoundError as error:
+            raise RuntimeError(f"run log disappeared: {self.path}") from error
+        if (self.path.is_symlink() or (current.st_dev, current.st_ino) != self.identity
+                or current.st_size < self.size):
+            raise RuntimeError(f"run log replaced or truncated: {self.path}")
+        self.size = current.st_size
+        return self.size
+
+    def read_line(self):
+        position = self.stream.tell()
+        available = self.extent() - position
+        if not available:
+            return None
+        line = self.stream.readline(available)
         if not line.endswith(b"\n"):
-            stream.seek(position)
-            time.sleep(0.05)
-            continue
-        line = line.rstrip(b"\r\n")
-        if line == expected or (prefix and line.startswith(expected)):
-            return
-        if guard_level and line.startswith(LEVEL_START):
-            raise RuntimeError("level changed after the expected level started")
+            self.stream.seek(position)
+            return None
+        return position, line.removesuffix(b"\n").removesuffix(b"\r")
+
+    def wait(self, expected, timeout, *, prefix=False, guard=None, fresh_after=0):
+        deadline = time.monotonic_ns() + timeout * SECOND
+        while time.monotonic_ns() < deadline:
+            entry = self.read_line()
+            if entry is None:
+                time.sleep(0.05)
+                continue
+            position, line = entry
+            if line == expected or (prefix and line.startswith(expected)):
+                if position < fresh_after:
+                    raise RuntimeError("cave suspension was already in the log when armed")
+                return
+            if guard:
+                guard(line)
+            if b"(exit, serialize" in line:
+                raise RuntimeError("game exited while waiting for the route")
+        raise RuntimeError(f"timed out waiting for {expected.decode('ascii')}")
+
+
+def check_level(line):
+    if line.startswith(LEVEL_START):
+        raise RuntimeError("level changed or restarted after the expected level started")
+
+
+def check_tower(line):
+    check_level(line)
+    if line.startswith(TOWER_CAVE + b"restore to "):
+        raise RuntimeError("cave state restored after the expected level started")
+
+
+def arm_tower(log):
+    input("With the chicken equipped, stop inside the cave before the sand warp and press Enter. ")
+    armed_at = log.extent()
+    print("Armed. Take the sand warp, boost straight up outside, then release the controls.",
+          flush=True)
+    log.wait(TOWER_SUSPENSION, 180, guard=check_tower, fresh_after=armed_at)
+    deadline = time.monotonic_ns() + TOWER_HANDOFF_MS * 1_000_000
+    print(f"Cave suspended. Handoff in {TOWER_HANDOFF_MS / 1000:g} seconds.", flush=True)
+    wait_until(deadline)
+
+
+def check_tower_handoff(line):
+    check_tower(line)
+    if line.startswith(TOWER_CAVE + b"state changed "):
+        raise RuntimeError("cave state changed again after suspension")
+
+
+def watch_tower(log):
+    while (entry := log.read_line()) is not None:
+        _, line = entry
+        check_tower_handoff(line)
         if b"(exit, serialize" in line:
-            raise RuntimeError("game exited while waiting for the route")
-    raise RuntimeError(f"timed out waiting for {expected.decode('ascii')}")
+            raise RuntimeError("game exited during the route")
 
 
-def mark(stream, path, current):
+def mark(log, path, current, guard=check_level):
     sequence = str(time.monotonic_ns()).encode("ascii")
     replacement = b"KYTY_LIVE_SEQ=" + sequence + b"\n"
     publish(path, current, replacement)
-    wait_log(stream, b"Live: seq " + sequence + b" applied at CP flip ", 15,
-             prefix=True, guard_level=True)
+    log.wait(b"Live: seq " + sequence + b" applied at CP flip ", 15,
+             prefix=True, guard=guard)
     return sequence.decode("ascii"), replacement
 
 
-def play(path, sequence, current, events, on_start):
+def play(path, sequence, current, events, on_start, before_pulse=None):
     on_start()
     try:
         started = time.monotonic_ns()
         for offset, hold, buttons, *axes in events:
             deadline = started + offset * 1_000_000
             wait_until(deadline)
+            if before_pulse:
+                before_pulse()
             if time.monotonic_ns() >= deadline + hold * 1_000_000:
                 raise RuntimeError(f"missed the pulse scheduled at {offset} ms")
             sequence += 1
@@ -246,29 +332,38 @@ def replay(args, run_dir):
              lambda: input("Press Enter when Astro is settled at the route start. "))
         return
     print(f"Waiting for a fresh game log at {log_path}", flush=True)
-    with open_log(log_path) as log:
+    with open_log(log_path) as stream:
+        log = RunLog(stream)
+        tower = args.route == TOWER_ROUTE
+        guard = check_tower_handoff if tower else check_level
         level, delay = LEVELS[args.route]
         start_seq = None
         live = b""
 
         def on_start():
             nonlocal start_seq, live
-            wait_log(log, LEVEL_START + level.encode("ascii"), 180)
+            log.wait(LEVEL_START + level.encode("ascii"), 180)
             if args.route == "encore-shelf-01":
-                wait_log(log, ENCORE_LANDING, 180, guard_level=True)
-            if args.manual:
+                log.wait(ENCORE_LANDING, 180, guard=check_level)
+            if tower:
+                arm_tower(log)
+                watch_tower(log)
+            elif args.manual:
                 input("Expected level started. Press Enter at the route's start landmark. ")
             else:
                 wait_until(time.monotonic_ns() + delay * SECOND)
             if args.measure:
-                start_seq, live = mark(log, live_path, live)
+                start_seq, live = mark(log, live_path, live, guard)
             print(f"Replaying {args.route}", flush=True)
 
-        play(pad_path, sequence, current, events, on_start)
+        play(pad_path, sequence, current, events, on_start,
+             (lambda: watch_tower(log)) if tower else None)
         if args.measure:
             tail_ms = REGIONAL_TAIL_MS.get(args.route, 1000)
             wait_until(time.monotonic_ns() + tail_ms * 1_000_000)
-            end_seq, _ = mark(log, live_path, live)
+            if tower:
+                watch_tower(log)
+            end_seq, _ = mark(log, live_path, live, guard)
             print(f"Traversal window {start_seq}:{end_seq}", flush=True)
 
 
@@ -277,7 +372,8 @@ def main():
     parser.add_argument("route", choices=ROUTES)
     parser.add_argument("run_dir", type=Path, help="existing directory for this run's command files")
     parser.add_argument("--log", type=Path, help="fresh launcher stdout log")
-    parser.add_argument("--manual", action="store_true", help="start when you press Enter")
+    parser.add_argument("--manual", action="store_true",
+                        help="press Enter at the route landmark to start or arm the replay")
     parser.add_argument("--measure", action="store_true", help="acknowledge traversal through KYTY_LIVE_FILE")
     args = parser.parse_args()
     if args.route in REGIONAL_TAIL_MS:

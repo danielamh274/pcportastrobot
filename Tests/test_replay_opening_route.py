@@ -20,6 +20,7 @@ class ReplayTest(unittest.TestCase):
         self.live = self.run_dir / "live.txt"
         self.now = 10 * replay.SECOND
         self.writes = []
+        self.log_events = []
         self.output = contexts.enter_context(contextlib.redirect_stdout(io.StringIO()))
         contexts.enter_context(patch.object(replay, "time", SimpleNamespace(
             monotonic_ns=lambda: self.now,
@@ -37,6 +38,12 @@ class ReplayTest(unittest.TestCase):
 
     def advance(self, nanoseconds):
         self.now += nanoseconds
+        while self.log_events and self.log_events[0][0] <= self.now:
+            _, action = self.log_events.pop(0)
+            action()
+
+    def at(self, milliseconds, action):
+        self.log_events.append((self.now + milliseconds * 1_000_000, action))
 
     def append_log(self, line):
         with self.log.open("ab") as stream:
@@ -77,7 +84,8 @@ class ReplayTest(unittest.TestCase):
         self.assertIn(f"Traversal window {start[0]}:{end[0]}", self.output.getvalue())
 
     def test_manual_regional_replays_wait_for_operator_and_acknowledgements(self):
-        for route, tail in replay.REGIONAL_TAIL_MS.items():
+        for route in ("dashing-dillo-wedge-01", "mighty-chewy-roof-01"):
+            tail = replay.REGIONAL_TAIL_MS[route]
             with self.subTest(route=route):
                 def ready(_):
                     self.assertFalse(self.pad.exists())
@@ -155,6 +163,105 @@ class ReplayTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "replaced or truncated"):
                 self.run_route("dashing-dillo-wedge-01")
         self.assertFalse(self.pad.exists())
+
+    def test_tower_waits_for_fresh_exact_suspension_and_uses_zero_tail(self):
+        def arm(_):
+            self.assertFalse(self.pad.exists())
+            self.assertFalse(self.live.exists())
+            self.append_log(replay.TOWER_CAVE + b"state changed 6->7")
+            self.append_log(replay.TOWER_SUSPENSION + b" extra")
+            self.at(500, lambda: self.append_log(replay.TOWER_SUSPENSION))
+
+        with patch("builtins.input", side_effect=arm) as prompt:
+            self.run_route(replay.TOWER_ROUTE)
+        prompt.assert_called_once()
+        self.assertEqual(len(replay.ROUTES[replay.TOWER_ROUTE]), 13)
+        self.assert_pulses(replay.TOWER_ROUTE, 0,
+                           delay_s=(500 + replay.TOWER_HANDOFF_MS) / 1000)
+
+    def test_tower_requires_manual_log_and_measure(self):
+        for missing in ("--manual", "--log", "--measure"):
+            options = {"--manual": ["--manual"], "--log": ["--log", str(self.log)],
+                       "--measure": ["--measure"]}
+            del options[missing]
+            argv = ["replay", replay.TOWER_ROUTE, str(self.run_dir)]
+            for values in options.values():
+                argv.extend(values)
+            with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaisesRegex(SystemExit, "2"):
+                    replay.main()
+
+    def test_tower_refuses_suspension_that_started_before_arming(self):
+        for complete in (True, False):
+            with self.subTest(complete=complete):
+                def arm(_):
+                    with self.log.open("ab") as stream:
+                        stream.write(replay.TOWER_SUSPENSION + (b"\n" if complete else b""))
+                    if not complete:
+                        self.at(50, lambda: self.append_log(b""))
+
+                with patch("builtins.input", side_effect=arm):
+                    with self.assertRaisesRegex(RuntimeError, "already in the log"):
+                        self.run_route(replay.TOWER_ROUTE)
+                self.log.unlink()
+                self.assertEqual(self.writes, [])
+
+    def test_tower_requires_exact_newline_terminated_marker(self):
+        def arm(_):
+            self.at(50, lambda: self.append_log(b"prefix " + replay.TOWER_SUSPENSION))
+            self.at(100, lambda: self.append_log(replay.TOWER_SUSPENSION + b" suffix"))
+            self.at(150, lambda: self.append_log(replay.TOWER_CAVE + b"state changed 6->7"))
+
+        with patch("builtins.input", side_effect=arm):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                self.run_route(replay.TOWER_ROUTE)
+        self.assertEqual(self.writes, [])
+
+    def test_tower_refuses_restart_and_checkpoint_restore_during_handoff(self):
+        for line, error in (
+            (replay.LEVEL_START + b"rocket_hourglass", "restarted"),
+            (replay.TOWER_CAVE + b"restore to 7 (current: 6)", "restored"),
+            (replay.TOWER_CAVE + b"state changed 6->7", "changed again"),
+        ):
+            with self.subTest(line=line):
+                def arm(_):
+                    self.at(50, lambda: self.append_log(replay.TOWER_SUSPENSION))
+                    self.at(100, lambda: self.append_log(line))
+
+                with patch("builtins.input", side_effect=arm):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        self.run_route(replay.TOWER_ROUTE)
+                self.log.unlink()
+                self.assertEqual(self.writes, [])
+
+    def test_tower_refuses_replaced_or_truncated_log_while_waiting(self):
+        for action in (lambda: self.log.write_bytes(b""),
+                       lambda: (self.log.rename(self.run_dir / "moved.log"), self.log.touch())):
+            with self.subTest(action=action):
+                def arm(_):
+                    self.at(50, action)
+
+                with patch("builtins.input", side_effect=arm):
+                    with self.assertRaisesRegex(RuntimeError, "replaced or truncated"):
+                        self.run_route(replay.TOWER_ROUTE)
+                self.log.unlink()
+                self.assertEqual(self.writes, [])
+
+    def test_tower_releases_the_pad_on_checkpoint_restore_during_inputs(self):
+        def arm(_):
+            self.at(50, lambda: self.append_log(replay.TOWER_SUSPENSION))
+            self.at(replay.TOWER_HANDOFF_MS + 600, lambda: self.append_log(
+                replay.TOWER_CAVE + b"restore to 7 (current: 6)"
+            ))
+
+        with patch("builtins.input", side_effect=arm):
+            with self.assertRaisesRegex(RuntimeError, "restored"):
+                self.run_route(replay.TOWER_ROUTE)
+        start, first_pulse, release = self.writes
+        self.assertEqual(start[1], self.live)
+        self.assertEqual(first_pulse[1], self.pad)
+        self.assertEqual(release[2].split()[1:], replay.command(1).split()[1:])
+        self.assertNotIn("Traversal window", self.output.getvalue())
 
     def test_timed_pulse_can_set_right_stick(self):
         replay.play(self.pad, 1, b"", ((450, 200, 16384, 23, 42, 75, 201),), lambda: None)
