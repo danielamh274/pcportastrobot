@@ -359,7 +359,7 @@ namespace AstroHybrid.App.Services
             var selectedGpuName = hardware?.SelectedGpu?.Name;
             var envVars = await Task.Run(() => BuildEnvironmentVariables(launchSettings, selectedGpuName, hardware?.SelectedGpu?.Vendor));
             // Frame Gen specific overrides
-            envVars["ASTROHYBRID_DLSSG"] = "1";
+            envVars["ASTROHYBRID_DLSSG"] = DlssFrameGenRuntimeAvailable(_rootDirectory) ? "1" : "0";
             envVars["ASTROHYBRID_CUDA_HOLE"] = "1";
             envVars["ASTROHYBRID_DLSS"] = "1";
 
@@ -391,26 +391,7 @@ namespace AstroHybrid.App.Services
             return await tcs.Task;
         }
 
-        // Output resolution, Window size and Fullscreen. The window variables are always written, so a value
-        // inherited from the environment never overrides the launcher's choice.
-        internal static void AddDisplayEnvironment(Dictionary<string, string> env, AppSettings settings)
-        {
-            // Indices 0..3,9 = 16:9 (9 = 4K), indices 4,5,8 = 21:9, indices 6,7 = 32:9 (#58, #98)
-            if (settings.Size >= 0 && settings.Size < AppSettings.ResolutionPresets.Length)
-            {
-                settings.ResolutionSize(out int width, out int height);
-                env["KYTY_GPU_WIDTH"] = width.ToString();
-                env["KYTY_GPU_HEIGHT"] = height.ToString();
-            }
-
-            settings.WindowSizeRequest(out int windowWidth, out int windowHeight);
-            env[WindowSizeOptions.WidthVariable] = windowWidth.ToString();
-            env[WindowSizeOptions.HeightVariable] = windowHeight.ToString();
-
-            env["KYTY_GPU_FULLSCREEN"] = settings.Fullscreen ? "1" : "0";
-        }
-
-        private Dictionary<string, string> BuildEnvironmentVariables(AppSettings settings, string? selectedGpuName, string? selectedGpuVendor)
+        internal Dictionary<string, string> BuildEnvironmentVariables(AppSettings settings, string? selectedGpuName, string? selectedGpuVendor)
         {
             ApplyControllerPrompts(settings);
 
@@ -525,7 +506,14 @@ namespace AstroHybrid.App.Services
 
             // NVIDIA options, as AstroBotLauncher.cs: DLSS and frame generation need the CUDA address
             // window and the NVIDIA runtime files next to the game.
-            if (settings.Upscale == 1 || settings.FrameGenMode != 0)
+            bool dlssFrameGen = settings.FrameGenMode != 0 && DlssFrameGenRuntimeAvailable(_rootDirectory);
+            if (settings.FrameGenMode != 0)
+            {
+                env["ASTROHYBRID_DLSSG"] = dlssFrameGen ? "1" : "0";
+                if (!dlssFrameGen)
+                    AppendDebugLog("DLSS Frame Generation runtime incomplete. Using the configured game FPS limit.");
+            }
+            if (settings.Upscale == 1 || dlssFrameGen)
             {
                 env["ASTROHYBRID_CUDA_HOLE"] = "1";
                 env["ASTROHYBRID_DLSS_PATH"] = Path.Combine(_rootDirectory, "Build", "RunHybrid");
@@ -568,14 +556,13 @@ namespace AstroHybrid.App.Services
             // Frame generation plan (AstroBotLauncher.FrameGenPlan): the game is never capped below 30.
             // Auto with a target starts at 2x with the game capped at half the target and lets the game
             // raise the multiplier; fixed modes cap the game at target / multiplier; no lock = uncapped.
-            if (settings.FrameGenMode != 0)
+            if (dlssFrameGen)
             {
                 var targetValues = new[] { 0, 50, 60, 90, 120, 144, 165 };
                 int goal = settings.FrameGenTarget >= 0 && settings.FrameGenTarget < targetValues.Length
                     ? targetValues[settings.FrameGenTarget] : 60;
                 int mult = settings.FrameGenMode == 1 ? 2 : Math.Min(Math.Max(settings.FrameGenMode, 2), 4);
                 int limit = goal == 0 ? 0 : Math.Max(30, goal / mult);
-                env["ASTROHYBRID_DLSSG"] = "1";
                 env["ASTROHYBRID_DLSSG_FRAMES"] = (mult - 1).ToString();
                 if (settings.FrameGenMode == 1 && goal != 0)
                 {
@@ -697,35 +684,16 @@ namespace AstroHybrid.App.Services
             return env;
         }
 
-        // Xbox prompts: patch the game's own icons and text into mods/; the dump and user mods are never modified.
-        private void ApplyControllerPrompts(AppSettings settings)
+        // Vulkan Frame Generation loads Streamline, DLSS-G, Reflex and PC Latency from the game directory.
+        private static bool DlssFrameGenRuntimeAvailable(string rootDirectory)
         {
-            var archivePath = Path.Combine(_rootDirectory, "Build", "RunHybrid", "app0.zar");
-            ZArchiveReader? archive = null;
-            try
-            {
-                Func<string, byte[]?>? reader = null;
-                if (File.Exists(archivePath))
-                {
-                    reader = guest =>
-                    {
-                        archive ??= ZArchiveReader.Open(archivePath);
-                        return archive.Entries.TryGetValue(guest, out var entry)
-                            ? archive.ReadEntry(entry, CancellationToken.None)
-                            : null;
-                    };
-                }
-                ControllerPrompts.Sync(_rootDirectory, settings.ControllerPrompts, reader,
-                    new[] { settings.GameDumpPath }, AppendDebugLog);
-            }
-            catch (Exception ex)
-            {
-                AppendDebugLog($"controller prompts skipped: {ex.Message}");
-            }
-            finally
-            {
-                archive?.Dispose();
-            }
+            var folder = Path.Combine(rootDirectory, "Build", "RunHybrid");
+            return File.Exists(Path.Combine(folder, "sl.interposer.dll")) &&
+                   File.Exists(Path.Combine(folder, "sl.common.dll")) &&
+                   File.Exists(Path.Combine(folder, "sl.dlss_g.dll")) &&
+                   File.Exists(Path.Combine(folder, "sl.reflex.dll")) &&
+                   File.Exists(Path.Combine(folder, "sl.pcl.dll")) &&
+                   File.Exists(Path.Combine(folder, "nvngx_dlssg.dll"));
         }
 
         // AMD's FSR frame generation runtime next to the game (the loader the FSR upscaler uses as well, and
