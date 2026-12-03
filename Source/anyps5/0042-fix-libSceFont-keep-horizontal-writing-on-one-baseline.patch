@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AnyPS5 contributors <noreply@localhost>
+Subject: [PATCH] Keep horizontal font writing on a single baseline
+
+Backport upstream AnyPS5 #5209 (410e3b8b21, 35f854562e). Writing steps moved the pen down by the glyph's vertical advance on every character, so text laid out through sceFontWritingRefersRenderStep drifted diagonally, one glyph per line, and each step's GlyphMetrics width and height were overwritten with the pen position, leaving the first glyph of a run at 0 x 0. Every writing form the library accepts (0x10, 0x11, 0x12) is horizontal, so the pen advances only along X and the step keeps the glyph's own size. Include the upstream regression test and debt note.
+---
+ core/libs/prx/libSceFont/src/Text.cpp |  4 +--
+ core/libs/tests/GuestSystemFont.cpp   | 41 +++++++++++++++++++++++++++
+ docs/dev/debt/libSceFont.md           |  1 +
+ 3 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/core/libs/prx/libSceFont/src/Text.cpp b/core/libs/prx/libSceFont/src/Text.cpp
+index 21c7596e18..cb3244f518 100644
+--- a/core/libs/prx/libSceFont/src/Text.cpp
++++ b/core/libs/prx/libSceFont/src/Text.cpp
+@@ -165,12 +165,10 @@ void FillWritingMetricsFromGlyph(FontWritingData& writing, const FontGlyphMetric
+     writing.rawGlyphMetrics = glyphMetrics;
+     writing.hasRawGlyphMetrics = true;
+     writing.step.advanceX = glyphMetrics.Horizontal.advance;
+-    writing.step.advanceY = glyphMetrics.Vertical.advance;
++    writing.step.advanceY = 0.0f;
+     writing.step.GlyphMetrics = glyphMetrics;
+     writing.step.Positioning.x = writing.step.x;
+     writing.step.Positioning.y = writing.step.y;
+-    writing.step.GlyphMetrics.width = writing.step.x;
+-    writing.step.GlyphMetrics.height = writing.step.y;
+ }
+ 
+ bool PopulateWritingStep(FontWritingData& writing, std::size_t index) {
+diff --git a/core/libs/tests/GuestSystemFont.cpp b/core/libs/tests/GuestSystemFont.cpp
+index f4b5946c3c..c38a2bbae3 100644
+--- a/core/libs/tests/GuestSystemFont.cpp
++++ b/core/libs/tests/GuestSystemFont.cpp
+@@ -290,6 +290,24 @@ static void CheckGlyphImages(FontHandle font, FontRenderer renderer) {
+     Require(sceFontDeleteGlyph(nullptr, &glyph) == SCE_FONT_OK && glyph == nullptr);
+ }
+ 
++struct ParsedText {
++    const char* text;
++    std::size_t at;
++    FontHandle font;
++};
++
++static std::int32_t APS5_VABI ParseText(FontTextSource* source, void** order, FontTextParseResult* result) {
++    auto* parsed = static_cast<ParsedText*>(source->textObject);
++    *order = const_cast<char*>(parsed->text + parsed->at);
++    if (parsed->text[parsed->at] == 0) {
++        result->Terminate.terminateCode = 0;
++        return 0;
++    }
++    result->FontCode.font = parsed->font;
++    result->FontCode.code = static_cast<unsigned char>(parsed->text[parsed->at++]);
++    return 1;
++}
++
+ int main() {
+     constexpr std::uint32_t EuropeanLight = 0x180700C3u;
+     constexpr std::uint32_t EuropeanBold = 0x180700C7u;
+@@ -352,6 +370,29 @@ int main() {
+     FontHorizontalLayout layout{};
+     Require(sceFontGetHorizontalLayout(font, &layout) == SCE_FONT_OK && layout.baselineOffset > 0.0f && layout.lineAdvance >= layout.baselineOffset);
+ 
++    ParsedText parsed{"AA", 0, font};
++    FontTextSource source{};
++    Require(sceFontTextSourceInit(&source, parsed.text, 2, ParseText, &parsed) == SCE_FONT_OK);
++    FontString string = nullptr;
++    Require(sceFontCreateString(&memory, &source, nullptr, &string) == SCE_FONT_OK && string != nullptr);
++    std::uint32_t characterCount = 0;
++    FontTextCharacter* characters = sceFontStringRefersTextCharacters(string, &characterCount);
++    Require(characters != nullptr && characterCount == 2);
++    FontWriting writing{};
++    Require(sceFontWritingInit(&writing, string, characters) == SCE_FONT_OK);
++    const FontWritingStep* step = sceFontWritingRefersRenderStep(&writing);
++    Require(step != nullptr);
++    const FontWritingStep first = *step;
++    step = sceFontWritingRefersRenderStep(&writing);
++    Require(step != nullptr);
++    const FontWritingStep second = *step;
++    Require(first.x == 0.0f && first.y == 0.0f && first.advanceX == 70.0f && first.advanceY == 0.0f);
++    Require(second.x == 70.0f && second.y == 0.0f && second.advanceX == 70.0f && second.advanceY == 0.0f);
++    Require(first.GlyphMetrics.width == 50.0f && first.GlyphMetrics.height == 70.0f);
++    Require(second.GlyphMetrics.width == 50.0f && second.GlyphMetrics.height == 70.0f);
++    Require(second.GlyphMetrics.Vertical.advance == 100.0f);
++    Require(sceFontDestroyString(&string) == SCE_FONT_OK);
++
+     FontHandle again = nullptr;
+     Require(sceFontOpenFontSet(library, EuropeanBold, 2, nullptr, &again) == SCE_FONT_OK && again != font);
+     FontHandle instance = nullptr;
+diff --git a/docs/dev/debt/libSceFont.md b/docs/dev/debt/libSceFont.md
+index a0f4c548a1..d6350784ff 100644
+--- a/docs/dev/debt/libSceFont.md
++++ b/docs/dev/debt/libSceFont.md
+@@ -51,3 +51,4 @@ The [glyph support registration and texture-image fill signatures](../../../core
+ 
+ - [sceFontCreateGraphicsServiceWithEdition and sceFontCreateWords](../../../core/libs/prx/libSceFont/src/Unimplemented.cpp) take their handle output in the fourth integer argument slot. The third slot is not read by the supplied module and is represented as an opaque 64-bit value; its declared source type remains unknown.
+ - [Word dictionaries](../../../core/libs/prx/libSceFont/src/Words.cpp): building, depth limit, sort and error rules and longest-match selection are read from disassembly, not measured on a console. The text source is parsed once instead of twice. More than 65535 nodes return `SCE_FONT_ERROR_FUNCTIONAL_LIMIT`, where the native 16-bit indices would wrap. The shape-entry test on the next character is skipped since strings built here have no shape entry. The low flag byte and flag bits 43-45 are tested as read; strings built here leave them clear, so names are ours.
++- [Font writing steps](../../../core/libs/prx/libSceFont/src/Text.cpp) (libSceFont) - every supported writing form (`0x10`, `0x11`, `0x12`) is horizontal, so a writing step's `advanceY` and the pen's vertical movement are zero and the step's `GlyphMetrics` keep the glyph's own width and height. This follows steps measured on PS4 11.00 firmware ("Ab c": `y` stays 0, `advanceY` is 0 on every step), not shadPS4's `FillWritingMetricsFromGlyph`, which copies the vertical advance. The drift came from advancing the pen by the vertical advance, not from the value of that advance: it stays reported by `sceFontGetCharGlyphMetrics` and its FreeType source is still unconfirmed on a title (see the metrics entry above). The step's width/height are not measured on the PS4 firmware; they keep the glyph's values.
