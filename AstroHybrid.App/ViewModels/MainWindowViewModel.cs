@@ -551,7 +551,7 @@ namespace AstroHybrid.App.ViewModels
             if (GameSource.Exists(Settings.GameDumpPath))
                 return Settings.GameDumpPath;
 
-            var choice = MessageBox.Show("Select your game source.\n\nYes: extracted game folder\nNo: standalone ZArchive (.zar)\nCancel: keep the saved path",
+            var choice = MessageBox.Show("Select your game source.\n\nYes: extracted game folder\nNo: standalone ZArchive (.zar), PS5 fake package (.pkg) or image (.ffpfsc, .ffpfs, .ffpkg, .exfat)\nCancel: keep the saved path",
                 "Select game source", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
             string selected;
             if (choice == MessageBoxResult.Yes)
@@ -568,8 +568,8 @@ namespace AstroHybrid.App.ViewModels
             {
                 var dialog = new Microsoft.Win32.OpenFileDialog
                 {
-                    Title = "Select your Astro Bot ZArchive",
-                    Filter = "ZArchive files (*.zar)|*.zar",
+                    Title = "Select your Astro Bot ZArchive, package or image",
+                    Filter = "Game archives (*.zar, *.pkg, *.ffpfsc, *.ffpfs, *.ffpkg, *.exfat)|*.zar;*.pkg;*.ffpfsc;*.ffpfs;*.ffpkg;*.exfat|ZArchive files (*.zar)|*.zar|PS5 fake packages (*.pkg)|*.pkg|PS5 images (*.ffpfsc, *.ffpfs, *.ffpkg, *.exfat)|*.ffpfsc;*.ffpfs;*.ffpkg;*.exfat",
                     CheckFileExists = true,
                     Multiselect = false
                 };

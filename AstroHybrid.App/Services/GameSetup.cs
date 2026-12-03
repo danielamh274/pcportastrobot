@@ -137,10 +137,13 @@ namespace AstroHybrid.App.Services
             string? archiveSource = null;
             if (GameSource.IsArchiveFile(selectedSource))
             {
-                Report(2, "Checking and extracting the required ZArchive setup files...");
+                Report(2, GameSource.IsImage(selectedSource)
+                    ? "Checking the package or image and extracting the required setup files..."
+                    : "Checking and extracting the required ZArchive setup files...");
                 var extractionProgress = progress == null ? null : new InlineProgress<ArchiveProgress>(p =>
                     Report(Math.Min(4, 1 + p.Percent * 4 / 100), p.Message));
-                dump = GameSource.MaterializeForSetup(selectedSource, Path.Combine(_root, "Build", "ZarSource"), extractionProgress);
+                dump = GameSource.MaterializeForSetup(selectedSource, Path.Combine(_root, "Build", "ZarSource"), extractionProgress,
+                    packageTool: PackageReader.ToolPath(_root));
                 archiveSource = selectedSource;
             }
 
@@ -461,6 +464,19 @@ namespace AstroHybrid.App.Services
         // "/app0/<name>=<folder>" per line; Run-AstroHybrid.bat passes them to the game.
         public const string App0AliasesFile = "app0-aliases.txt";
 
+        // The PS5 package or image (.pkg, .ffpfsc, .ffpfs, .ffpkg, .exfat) the game streams its files from,
+        // when setup was run on one: a line with its full path. It stays where it is (it is never copied); the
+        // launcher passes the path to the game in APS5_APP0_IMAGE.
+        public const string App0ImageFile = "app0-image.txt";
+
+        public static string? ReadApp0Image(string runHybrid)
+        {
+            var path = Path.Combine(runHybrid, App0ImageFile);
+            if (!File.Exists(path)) return null;
+            var package = File.ReadAllText(path).Trim();
+            return package.Length == 0 ? null : package;
+        }
+
         public static Dictionary<string, string> ReadApp0Aliases(string runHybrid)
         {
             var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -489,6 +505,9 @@ namespace AstroHybrid.App.Services
             var aliasesFile = Path.Combine(_runHybrid, App0AliasesFile);
             if (File.Exists(aliasesFile))
                 File.Delete(aliasesFile);
+            var packageFile = Path.Combine(_runHybrid, App0ImageFile);
+            if (File.Exists(packageFile))
+                File.Delete(packageFile);
             var aliases = new List<string>();
             foreach (var dir in Directory.GetDirectories(dump))
             {
@@ -527,7 +546,12 @@ namespace AstroHybrid.App.Services
                 }
                 LinkOrCopy(file, Path.Combine(app0, Path.GetFileName(file)));
             }
-            if (archiveSource != null)
+            if (archiveSource != null && GameSource.IsImage(archiveSource))
+            {
+                File.WriteAllText(packageFile, Path.GetFullPath(archiveSource));
+                log($"{App0ImageFile}: the game streams its files from {Path.GetFullPath(archiveSource)} (not copied)");
+            }
+            else if (archiveSource != null)
             {
                 LinkOrCopy(archiveSource, archive);
                 log("app0.zar: linked the selected standalone archive beside app0");
@@ -572,6 +596,9 @@ namespace AstroHybrid.App.Services
                     return $"the link app0\\{Path.GetFileName(dir)} points to a folder that can't be opened ({ex.Message.Trim()})";
                 }
             }
+            var package = ReadApp0Image(runHybrid);
+            if (package != null && !File.Exists(package))
+                return $"the game package or image {package} can't be found; is its drive connected?";
             // Folders read through APS5_PATH_ALIASES (#135) must still be where setup found them.
             var aliases = ReadApp0Aliases(runHybrid);
             foreach (var alias in aliases)

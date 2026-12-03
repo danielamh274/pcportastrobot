@@ -62,7 +62,7 @@
                 <StackPanel x:Name="GameSelectionPanel" Visibility="Collapsed">
                     <TextBlock Style="{StaticResource SectionHeaderStyle}" Text="Select Game Dump"/>
                     <TextBlock Style="{StaticResource BodyTextStyle}" Margin="0,0,0,10">
-                        Browse to your Astro Bot PS5 dump folder or select a standalone ZArchive (.zar):
+                        Browse to your Astro Bot PS5 dump folder, or select a standalone ZArchive (.zar), PS5 fake package (.pkg) or image (.ffpfsc, .ffpfs, .ffpkg, .exfat):
                     </TextBlock>
 
                     <Grid Margin="0,0,0,10">
@@ -79,7 +79,7 @@
                                 Command="{Binding BrowseCommand}"
                                 Style="{StaticResource SecondaryButtonStyle}"
                                 Margin="10,0,0,0" MinWidth="110" MinHeight="44"/>
-                        <Button Grid.Column="2" Content="Browse .zar..."
+                        <Button Grid.Column="2" Content="Browse archive..."
                                 Command="{Binding BrowseArchiveCommand}"
                                 Style="{StaticResource SecondaryButtonStyle}"
                                 Margin="10,0,0,0" MinWidth="110" MinHeight="44"/>

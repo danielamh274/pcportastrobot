@@ -47,6 +47,7 @@ $noticePath = Join-Path $root 'NOTICE'
 if (Test-Path $noticePath) { Copy-Item $noticePath $stage }
 $zstdLicense = Join-Path $root 'licenses\ZstdSharp.license.txt'
 if (Test-Path $zstdLicense) { Copy-Item $zstdLicense (Join-Path $stage 'licenses') }
+Copy-Item (Join-Path $root 'licenses\ps5pkg.license.txt') (Join-Path $stage 'licenses')
 foreach ($extraBat in 'Run-AstroHybrid-DLSS.bat', 'Run-AstroHybrid-FG.bat') {
     $batPath = Join-Path $root $extraBat
     if (Test-Path $batPath) { Copy-Item $batPath $stage }
@@ -61,6 +62,8 @@ if (Test-Path $linuxSh) {
 
 # AnyPS5's relinker (needs only the Universal C runtime that ships with Windows 10/11).
 Copy-Item (Join-Path $root 'Build\anyps5\core\relinker\relinker.exe') (Join-Path $stage 'tools')
+# The PS5 package/image reader setup uses for .pkg, .ffpfsc, .ffpfs, .ffpkg and .exfat sources (far-ps5pkg's GPL-2.0 core, statically linked).
+Copy-Item (Join-Path $root 'Build\anyps5\3rdparty\ps5pkg\ps5pkgx.exe') (Join-Path $stage 'tools')
 
 # Runtime next to the game, taken from the working install (hard links resolve to real copies).
 $src = Join-Path $root 'Build\RunHybrid'

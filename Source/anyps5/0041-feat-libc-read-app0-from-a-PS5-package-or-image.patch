@@ -1,0 +1,524 @@
+From 0ec6037f41ba601e1073afbf8a8d8fb2f74401cc Mon Sep 17 00:00:00 2001
+From: danzig666 <5346511+danzig666@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 09:14:36 +0100
+Subject: [PATCH] feat(libc): read /app0 from a PS5 package or image
+
+AppArchive gets a backend interface with two implementations: the existing
+ZArchive one and one for PS5 fake/debug packages and .ffpfsc, .ffpfs,
+.ffpkg (UFS2) and exFAT images, read in place through the GPL-2.0-or-later
+core of far-ps5pkg (3rdparty/ps5pkg, built with PS5PKG_GPL2_ONLY and libc's
+DWARF unwind model on MinGW); the format is detected from the contents.
+The file is APS5_APP0_IMAGE, or exactly one of app0.pkg, app0.ffpfsc,
+app0.ffpfs, app0.ffpkg and app0.exfat beside app0; two of them, or one
+together with app0.zar, are refused. Lookups stay case-insensitive, loose
+files and the .odx fallback work as for app0.zar, and a package's
+pkg_metadata entries stay out of /app0. Linux reports that packages and
+images need the Windows build.
+
+Tested: guest_app_archive (all modes, including package-invalid,
+package-and-archive and two-images), guest_archive_stdio and
+guest_kernel_app_archive pass. package-copy reads eboot.bin and a 583 MB
+data file of a real 38 GB package with the same SHA-256 as extracting
+them with ps5img, and reads files from small .ffpfsc (exFAT, UFS2 and PFS
+inside), .ffpfs, .ffpkg and .exfat test images byte-identical to their
+sources, including a case-insensitive path and the .odx fallback.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .gitmodules                           |   3 +
+ 3rdparty/ps5pkg                       |   1 +
+ CMakeLists.txt                        |   1 +
+ cmake/Ps5Pkg.cmake                    |   8 +
+ core/libs/prx/libc/CMakeLists.txt     |   5 +-
+ core/libs/prx/libc/src/AppArchive.cpp | 231 +++++++++++++++++++++++---
+ core/libs/tests/GuestAppArchive.cpp   |  67 +++++++-
+ docs/dev/ENVIRONMENT.md               |   1 +
+ 8 files changed, 289 insertions(+), 28 deletions(-)
+ create mode 160000 3rdparty/ps5pkg
+ create mode 100644 cmake/Ps5Pkg.cmake
+
+diff --git a/.gitmodules b/.gitmodules
+index 219621ad1a..58a6741349 100644
+--- a/.gitmodules
++++ b/.gitmodules
+@@ -67,3 +67,6 @@
+ [submodule "3rdparty/nghttp2"]
+ 	path = 3rdparty/nghttp2
+ 	url = https://github.com/nghttp2/nghttp2.git
++[submodule "3rdparty/ps5pkg"]
++	path = 3rdparty/ps5pkg
++	url = https://github.com/danzig666/far-ps5pkg.git
+diff --git a/3rdparty/ps5pkg b/3rdparty/ps5pkg
+new file mode 160000
+index 0000000000..55f7c7cde9
+--- /dev/null
++++ b/3rdparty/ps5pkg
+@@ -0,0 +1 @@
++Subproject commit 55f7c7cde98e4842b18153f4c8b3ca4a6e9f877f
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ea9d809261..9860b0be02 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -474,6 +474,7 @@ add_subdirectory(3rdparty/libusb-cmake EXCLUDE_FROM_ALL)
+ set_target_properties(usb-1.0 PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ 
+ include(cmake/ZArchive.cmake)
++include(cmake/Ps5Pkg.cmake)
+ include(cmake/Opus.cmake)
+ if(WIN32)
+     set(MI_BUILD_SHARED ON CACHE BOOL "" FORCE)
+diff --git a/cmake/Ps5Pkg.cmake b/cmake/Ps5Pkg.cmake
+new file mode 100644
+index 0000000000..23a5915b6c
+--- /dev/null
++++ b/cmake/Ps5Pkg.cmake
+@@ -0,0 +1,8 @@
++if(WIN32)
++    set(PS5PKG_GPL2_ONLY ON CACHE BOOL "" FORCE)
++    set(PS5PKG_BUILD_TOOLS ON CACHE BOOL "" FORCE)
++    if(MINGW)
++        set(PS5PKG_CORE_COMPILE_OPTIONS -fno-asynchronous-unwind-tables CACHE STRING "" FORCE)
++    endif()
++    add_subdirectory(${CMAKE_SOURCE_DIR}/3rdparty/ps5pkg ${CMAKE_BINARY_DIR}/3rdparty/ps5pkg)
++endif()
+diff --git a/core/libs/prx/libc/CMakeLists.txt b/core/libs/prx/libc/CMakeLists.txt
+index 79a84ff8ea..5235cad706 100644
+--- a/core/libs/prx/libc/CMakeLists.txt
++++ b/core/libs/prx/libc/CMakeLists.txt
+@@ -128,6 +128,9 @@ target_include_directories(libc PRIVATE
+ )
+ 
+ target_link_libraries(libc PRIVATE zarchive)
++if(WIN32)
++    target_link_libraries(libc PRIVATE ps5pkg_core)
++endif()
+ 
+ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+     target_compile_options(libc PRIVATE -ffp-contract=off)
+@@ -247,7 +250,7 @@ if(BUILD_TESTING)
+     target_include_directories(guest_app_archive_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(guest_app_archive_tests PRIVATE libc zarchive)
+     configure_windows_unwind(guest_app_archive_tests)
+-    foreach(mode present absent damaged invalid wrapped)
++    foreach(mode present absent damaged invalid wrapped package-invalid package-and-archive two-images)
+         add_test(NAME guest_app_archive_${mode} COMMAND guest_app_archive_tests ${mode})
+         set_tests_properties(guest_app_archive_${mode} PROPERTIES TIMEOUT 20)
+         if(WIN32)
+diff --git a/core/libs/prx/libc/src/AppArchive.cpp b/core/libs/prx/libc/src/AppArchive.cpp
+index fa081d1b56..a2bb19793c 100644
+--- a/core/libs/prx/libc/src/AppArchive.cpp
++++ b/core/libs/prx/libc/src/AppArchive.cpp
+@@ -3,20 +3,196 @@
+ 
+ #include <zarchive/zarchivereader.h>
+ 
++#if defined(_WIN32)
++#include <filesource.h>
++#include <image.h>
++#endif
++
+ #include <algorithm>
++#include <cstdlib>
+ #include <limits>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+ #include <stdexcept>
+ #include <string_view>
++#include <unordered_map>
+ 
+ namespace {
+ 
++constexpr std::uint32_t InvalidHandle = 0xFFFFFFFF;
++
++class Backend {
++public:
++    virtual ~Backend() = default;
++    virtual std::uint32_t LookUp(const std::string& relative) const = 0;
++    virtual bool IsDirectory(std::uint32_t handle) const = 0;
++    virtual bool IsFile(std::uint32_t handle) const = 0;
++    virtual std::uint64_t Size(std::uint32_t handle) const = 0;
++    virtual std::uint64_t Read(std::uint32_t handle, std::uint64_t offset, std::uint64_t length, void* buffer) = 0;
++    virtual std::vector<AppArchiveDirectoryEntry> List(std::uint32_t handle) const = 0;
++};
++
++bool SameComponent(std::string_view left, std::string_view right) {
++    if (left.size() != right.size()) return false;
++    const auto fold = [](unsigned char value) { return value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value; };
++    for (std::size_t i = 0; i < left.size(); ++i) if (fold(left[i]) != fold(right[i])) return false;
++    return true;
++}
++
++class ZArchiveBackend final : public Backend {
++public:
++    explicit ZArchiveBackend(std::unique_ptr<ZArchiveReader> reader) : reader_(std::move(reader)) {}
++    std::uint32_t LookUp(const std::string& relative) const override {
++        const auto handle = reader_->LookUp(relative);
++        return handle == ZARCHIVE_INVALID_NODE ? InvalidHandle : handle;
++    }
++    bool IsDirectory(std::uint32_t handle) const override { return reader_->IsDirectory(handle); }
++    bool IsFile(std::uint32_t handle) const override { return reader_->IsFile(handle); }
++    std::uint64_t Size(std::uint32_t handle) const override { return reader_->GetFileSize(handle); }
++    std::uint64_t Read(std::uint32_t handle, std::uint64_t offset, std::uint64_t length, void* buffer) override {
++        const auto expected = std::min(length, Size(handle) - offset);
++        const auto read = reader_->ReadFromFile(handle, offset, length, buffer);
++        if (read != expected) throw std::runtime_error("app0.zar is damaged: a compressed block of handle " + std::to_string(handle) + " cannot be read");
++        return read;
++    }
++    std::vector<AppArchiveDirectoryEntry> List(std::uint32_t handle) const override {
++        std::vector<AppArchiveDirectoryEntry> entries;
++        const auto count = reader_->GetDirEntryCount(handle);
++        entries.reserve(count);
++        for (std::uint32_t index = 0; index < count; ++index) {
++            ZArchiveReader::DirEntry entry{};
++            if (!reader_->GetDirEntry(handle, index, entry)) throw std::runtime_error("app0.zar is damaged: directory entry " + std::to_string(index) + " cannot be read");
++            entries.push_back({std::string(entry.name), entry.isDirectory, 0, entry.size});
++        }
++        return entries;
++    }
++
++private:
++    std::unique_ptr<ZArchiveReader> reader_;
++};
++
++#if defined(_WIN32)
++std::string Folded(std::string_view text) {
++    std::string folded(text);
++    for (auto& value : folded) if (value >= 'A' && value <= 'Z') value = static_cast<char>(value + ('a' - 'A'));
++    return folded;
++}
++
++class ImageBackend final : public Backend {
++public:
++    explicit ImageBackend(const std::filesystem::path& path) : name_(path.filename().string()) {
++        const auto utf8 = path.u8string();
++        try {
++            volume_ = ps5::open_image(std::make_shared<ps5::FileSource>(std::string(utf8.begin(), utf8.end())));
++        } catch (const std::exception& error) {
++            throw std::runtime_error("the /app0 image " + path.string() + " is not a readable PS5 package or image: " + error.what());
++        }
++        nodes_.push_back({"", true, 0, NoEntry, {}, {}});
++        const auto& entries = volume_->entries();
++        for (std::size_t index = 0; index < entries.size(); ++index) {
++            const auto& entry = entries[index];
++            const auto entryPath = ps5::wide_to_utf8(entry.path);
++            std::vector<std::string> parts;
++            for (std::size_t start = 0; start <= entryPath.size();) {
++                const auto end = std::min(entryPath.find_first_of("/\\", start), entryPath.size());
++                if (end > start) parts.push_back(entryPath.substr(start, end - start));
++                start = end + 1;
++            }
++            if (parts.empty() || SameComponent(parts.front(), "pkg_metadata")) continue;
++            std::uint32_t parent = 0;
++            for (std::size_t part = 0; part < parts.size(); ++part) {
++                const bool directory = part + 1 < parts.size() || entry.dir;
++                const auto key = Folded(parts[part]);
++                const auto found = nodes_[parent].byName.find(key);
++                if (found != nodes_[parent].byName.end()) {
++                    if (nodes_[found->second].directory != directory) throw std::runtime_error(name_ + " lists " + entryPath + " as both a file and a directory");
++                    parent = found->second;
++                    continue;
++                }
++                const auto handle = static_cast<std::uint32_t>(nodes_.size());
++                nodes_.push_back({parts[part], directory, directory ? 0 : entry.size, directory ? NoEntry : index, {}, {}});
++                nodes_[parent].children.push_back(handle);
++                nodes_[parent].byName.emplace(key, handle);
++                parent = handle;
++            }
++        }
++        if (nodes_.front().children.empty()) throw std::runtime_error("the /app0 image has no game files: " + path.string());
++        sources_.resize(nodes_.size());
++    }
++    std::uint32_t LookUp(const std::string& relative) const override {
++        std::uint32_t handle = 0;
++        for (std::size_t start = 0; start < relative.size();) {
++            const auto end = std::min(relative.find('/', start), relative.size());
++            if (end > start) {
++                if (!nodes_[handle].directory) return InvalidHandle;
++                const auto found = nodes_[handle].byName.find(Folded(std::string_view(relative).substr(start, end - start)));
++                if (found == nodes_[handle].byName.end()) return InvalidHandle;
++                handle = found->second;
++            }
++            start = end + 1;
++        }
++        return handle;
++    }
++    bool IsDirectory(std::uint32_t handle) const override { return Node(handle).directory; }
++    bool IsFile(std::uint32_t handle) const override { return !Node(handle).directory; }
++    std::uint64_t Size(std::uint32_t handle) const override { return Node(handle).size; }
++    std::uint64_t Read(std::uint32_t handle, std::uint64_t offset, std::uint64_t length, void* buffer) override {
++        const auto& node = Node(handle);
++        const auto count = std::min(length, node.size - offset);
++        std::shared_ptr<ps5::Source> source;
++        {
++            std::lock_guard lock(mutex_);
++            if (!sources_[handle]) sources_[handle] = volume_->open(node.entry);
++            source = sources_[handle];
++        }
++        try {
++            source->read(offset, buffer, static_cast<std::size_t>(count));
++        } catch (const std::exception& error) {
++            throw std::runtime_error(name_ + " is damaged: " + node.name + " cannot be read at offset " + std::to_string(offset) + ": " + error.what());
++        }
++        return count;
++    }
++    std::vector<AppArchiveDirectoryEntry> List(std::uint32_t handle) const override {
++        std::vector<AppArchiveDirectoryEntry> entries;
++        for (const auto child : Node(handle).children) entries.push_back({nodes_[child].name, nodes_[child].directory, 0, nodes_[child].size});
++        return entries;
++    }
++
++private:
++    static constexpr std::size_t NoEntry = std::numeric_limits<std::size_t>::max();
++    struct PackageNode {
++        std::string name;
++        bool directory;
++        std::uint64_t size;
++        std::size_t entry;
++        std::vector<std::uint32_t> children;
++        std::unordered_map<std::string, std::uint32_t> byName;
++    };
++    const PackageNode& Node(std::uint32_t handle) const {
++        if (handle >= nodes_.size()) throw std::invalid_argument(name_ + " handle " + std::to_string(handle) + " does not exist");
++        return nodes_[handle];
++    }
++    std::string name_;
++    ps5::VolumePtr volume_;
++    std::vector<PackageNode> nodes_;
++    std::mutex mutex_;
++    std::vector<std::shared_ptr<ps5::Source>> sources_;
++};
++#endif
++
++std::unique_ptr<Backend> OpenImage(const std::filesystem::path& path) {
++#if defined(_WIN32)
++    return std::make_unique<ImageBackend>(path);
++#else
++    throw std::runtime_error("PS5 packages and images at /app0 need the Windows build: " + path.string());
++#endif
++}
++
+ struct Archive {
+     std::mutex mutex;
+     bool opened = false;
+-    std::unique_ptr<ZArchiveReader> reader;
++    std::unique_ptr<Backend> reader;
+     std::filesystem::path path;
+     std::filesystem::path app0;
+ };
+@@ -26,11 +202,18 @@ Archive& State() {
+     return *archive;
+ }
+ 
+-bool SameComponent(std::string_view left, std::string_view right) {
+-    if (left.size() != right.size()) return false;
+-    const auto fold = [](unsigned char value) { return value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value; };
+-    for (std::size_t i = 0; i < left.size(); ++i) if (fold(left[i]) != fold(right[i])) return false;
+-    return true;
++std::filesystem::path ImagePath(const std::filesystem::path& app0) {
++    if (const char* value = std::getenv("APS5_APP0_IMAGE"); value != nullptr && *value != '\0') return std::filesystem::path(value);
++    std::filesystem::path found;
++    for (const char* extension : {".pkg", ".ffpfsc", ".ffpfs", ".ffpkg", ".exfat"}) {
++        auto candidate = app0;
++        candidate += extension;
++        std::error_code error;
++        if (!std::filesystem::is_regular_file(candidate, error)) continue;
++        if (!found.empty()) throw std::runtime_error("more than one image was found beside app0; keep one of them: " + found.string() + ", " + candidate.string());
++        found = candidate;
++    }
++    return found;
+ }
+ 
+ Archive& Opened() {
+@@ -40,8 +223,12 @@ Archive& Opened() {
+     const auto app0 = ResolveDiskPath_nid_no_patch("/app0").lexically_normal();
+     auto candidate = app0;
+     candidate += ".zar";
++    const auto package = ImagePath(app0);
+     std::error_code error;
+-    if (std::filesystem::is_regular_file(candidate, error)) {
++    const bool zar = std::filesystem::is_regular_file(candidate, error);
++    if (zar && !package.empty())
++        throw std::runtime_error("both app0.zar and a PS5 package or image were found for /app0; keep one of them: " + candidate.string() + ", " + package.string());
++    if (zar) {
+         std::unique_ptr<ZArchiveReader> reader(ZArchiveReader::OpenFromFile(candidate));
+         if (!reader) throw std::runtime_error("app0.zar is not a readable ZArchive: " + candidate.string());
+         const auto root = reader->LookUp("");
+@@ -51,8 +238,11 @@ Archive& Opened() {
+             if (entry.isDirectory && SameComponent(entry.name, "app0"))
+                 throw std::runtime_error("app0.zar has a wrapped app0/ root: store app0's contents at the archive root, without an app0/ prefix: " + candidate.string());
+         }
+-        archive.reader = std::move(reader);
++        archive.reader = std::make_unique<ZArchiveBackend>(std::move(reader));
+         archive.path = candidate;
++    } else if (!package.empty()) {
++        archive.reader = OpenImage(package);
++        archive.path = package;
+     }
+     archive.app0 = app0;
+     archive.opened = true;
+@@ -109,7 +299,7 @@ std::shared_ptr<OpenFile> Attached(int descriptor) {
+     return found == g_descriptors.end() ? nullptr : found->second;
+ }
+ 
+-ZArchiveReader& Reader(std::uint32_t handle) {
++Backend& Reader(std::uint32_t handle) {
+     auto& archive = Opened();
+     if (!archive.reader) throw std::logic_error("app0.zar handle " + std::to_string(handle) + " used without an archive");
+     return *archive.reader;
+@@ -126,47 +316,36 @@ bool AppArchiveLookup_nid_no_patch(const std::filesystem::path& hostPath, AppArc
+     std::string relative;
+     if (!ArchiveRelative(archive, hostPath, relative)) return false;
+     auto handle = archive.reader->LookUp(relative);
+-    if (handle == ZARCHIVE_INVALID_NODE) {
++    if (handle == InvalidHandle) {
+         constexpr std::string_view suffix = ".odx";
+         if (relative.size() < suffix.size() || !SameComponent(std::string_view(relative).substr(relative.size() - suffix.size()), suffix) ||
+             !hostPath.has_filename() || NativeShadows(hostPath)) return false;
+         relative += 'b';
+         handle = archive.reader->LookUp(relative);
+-        if (handle == ZARCHIVE_INVALID_NODE || !archive.reader->IsFile(handle)) return false;
++        if (handle == InvalidHandle || !archive.reader->IsFile(handle)) return false;
+         auto binaryPath = hostPath;
+         binaryPath += 'b';
+         if (NativeNameShadows(binaryPath)) return false;
+     }
+     node->Handle = handle;
+     node->Directory = archive.reader->IsDirectory(handle);
+-    node->Size = node->Directory ? 0 : archive.reader->GetFileSize(handle);
++    node->Size = node->Directory ? 0 : archive.reader->Size(handle);
+     return true;
+ }
+ 
+ std::uint64_t AppArchiveRead_nid_no_patch(std::uint32_t handle, std::uint64_t offset, void* buffer, std::uint64_t length) {
+     auto& reader = Reader(handle);
+     if (!reader.IsFile(handle)) throw std::invalid_argument("AppArchiveRead: handle " + std::to_string(handle) + " is not a file");
+-    const auto size = reader.GetFileSize(handle);
++    const auto size = reader.Size(handle);
+     if (length == 0 || offset >= size) return 0;
+     if (buffer == nullptr) throw std::invalid_argument("AppArchiveRead: null buffer");
+-    const auto expected = std::min(length, size - offset);
+-    const auto read = reader.ReadFromFile(handle, offset, length, buffer);
+-    if (read != expected) throw std::runtime_error("app0.zar is damaged: a compressed block of handle " + std::to_string(handle) + " cannot be read");
+-    return read;
++    return reader.Read(handle, offset, length, buffer);
+ }
+ 
+ std::vector<AppArchiveDirectoryEntry> AppArchiveList_nid_no_patch(std::uint32_t handle) {
+     auto& reader = Reader(handle);
+     if (!reader.IsDirectory(handle)) throw std::invalid_argument("AppArchiveList: handle " + std::to_string(handle) + " is not a directory");
+-    std::vector<AppArchiveDirectoryEntry> entries;
+-    const auto count = reader.GetDirEntryCount(handle);
+-    entries.reserve(count);
+-    for (std::uint32_t index = 0; index < count; ++index) {
+-        ZArchiveReader::DirEntry entry{};
+-        if (!reader.GetDirEntry(handle, index, entry)) throw std::runtime_error("app0.zar is damaged: directory entry " + std::to_string(index) + " cannot be read");
+-        entries.push_back({std::string(entry.name), entry.isDirectory, 0, entry.size});
+-    }
+-    return entries;
++    return reader.List(handle);
+ }
+ 
+ std::vector<AppArchiveDirectoryEntry> AppArchiveListDirectory_nid_no_patch(const std::filesystem::path& hostPath) {
+diff --git a/core/libs/tests/GuestAppArchive.cpp b/core/libs/tests/GuestAppArchive.cpp
+index 4978109e97..c289e5cb12 100644
+--- a/core/libs/tests/GuestAppArchive.cpp
++++ b/core/libs/tests/GuestAppArchive.cpp
+@@ -248,9 +248,71 @@ void Invalid(const std::filesystem::path& root) {
+ 
+ }
+ 
++void PackageInvalid(const std::filesystem::path& root) {
++    { std::ofstream package(root / "app0.pkg", std::ios::binary); package << "not a package"; }
++    AppArchiveNode node{};
++    bool thrown = false;
++#if defined(_WIN32)
++    const char* expected = "is not a readable PS5 package or image";
++#else
++    const char* expected = "PS5 packages and images at /app0 need the Windows build";
++#endif
++    try { (void)Lookup("/app0/Readme.TXT", node); } catch (const std::runtime_error& error) { thrown = std::strstr(error.what(), expected) != nullptr; }
++    Require(thrown, "an unreadable app0.pkg was not reported");
++}
++
++void PackageAndArchive(const std::filesystem::path& root) {
++    AppArchiveFixture::WriteArchive(root / "app0.zar", Contents());
++    { std::ofstream package(root / "app0.pkg", std::ios::binary); package << "not a package"; }
++    AppArchiveNode node{};
++    bool thrown = false;
++    try { (void)Lookup("/app0/Readme.TXT", node); } catch (const std::runtime_error& error) { thrown = std::strstr(error.what(), "both app0.zar and a PS5 package or image") != nullptr; }
++    Require(thrown, "app0.zar and app0.pkg were both accepted");
++}
++
++void TwoImages(const std::filesystem::path& root) {
++    { std::ofstream package(root / "app0.pkg", std::ios::binary); package << "not a package"; }
++    { std::ofstream image(root / "app0.ffpfsc", std::ios::binary); image << "not an image"; }
++    AppArchiveNode node{};
++    bool thrown = false;
++    try { (void)Lookup("/app0/Readme.TXT", node); } catch (const std::runtime_error& error) { thrown = std::strstr(error.what(), "more than one image was found beside app0") != nullptr; }
++    Require(thrown, "two images beside app0 were accepted");
++}
++
++int PackageCopy(const char* guestPath, const char* output) {
++    AppArchiveNode node{};
++    if (!Lookup(guestPath, node) || node.Directory) {
++        std::cerr << "archive " << AppArchivePath_nid_no_patch().string() << ", " << guestPath << " resolved to " << ResolveArchivedPath_nid_no_patch(guestPath).string() << '\n';
++        AppArchiveNode root{};
++        if (Lookup("/app0", root) && root.Directory)
++            for (const auto& entry : AppArchiveList_nid_no_patch(root.Handle)) std::cerr << "  " << entry.Name << (entry.Directory ? "/" : "") << '\n';
++        Require(false, "the file was not found in the package");
++    }
++    std::ofstream file(output, std::ios::binary);
++    std::vector<char> buffer(16u << 20);
++    for (std::uint64_t offset = 0; offset < node.Size;) {
++        const auto read = AppArchiveRead_nid_no_patch(node.Handle, offset, buffer.data(), buffer.size());
++        Require(read != 0, "the package read stopped early");
++        file.write(buffer.data(), static_cast<std::streamsize>(read));
++        offset += read;
++    }
++    std::cout << AppArchivePath_nid_no_patch().string() << " " << node.Size << '\n';
++    return 0;
++}
++
+ int main(int argc, char** argv) {
++    if (argc == 4 && std::string(argv[1]) == "package-copy") {
++        const auto output = std::filesystem::absolute(argv[3]);
++        const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-app-package");
++        const auto result = PackageCopy(argv[2], output.string().c_str());
++        std::error_code error;
++        std::filesystem::current_path(std::filesystem::temp_directory_path(), error);
++        std::filesystem::remove_all(root, error);
++        return result;
++    }
+     if (argc != 2) {
+-        std::cerr << "usage: guest_app_archive_tests present|absent|damaged|invalid|wrapped\n";
++        std::cerr << "usage: guest_app_archive_tests present|absent|damaged|invalid|wrapped|package-invalid|package-and-archive|two-images\n"
++                     "       guest_app_archive_tests package-copy <guest path> <output file>\n";
+         return 2;
+     }
+     const std::string mode = argv[1];
+@@ -260,6 +322,9 @@ int main(int argc, char** argv) {
+     else if (mode == "damaged") Damaged(root);
+     else if (mode == "invalid") Invalid(root);
+     else if (mode == "wrapped") Wrapped(root);
++    else if (mode == "package-invalid") PackageInvalid(root);
++    else if (mode == "package-and-archive") PackageAndArchive(root);
++    else if (mode == "two-images") TwoImages(root);
+     else return 2;
+     std::error_code error;
+     std::filesystem::current_path(std::filesystem::temp_directory_path(), error);
+diff --git a/docs/dev/ENVIRONMENT.md b/docs/dev/ENVIRONMENT.md
+index ac8a6bc62d..150e2ac0f6 100644
+--- a/docs/dev/ENVIRONMENT.md
++++ b/docs/dev/ENVIRONMENT.md
+@@ -12,6 +12,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
+ | `ANYPS5_LOADEXEC_TEST_ROOT` | string | `core/libs/tests/GuestLoadExecHost.cpp` |  | directory the load-exec host test reads its guest executable from |
+ | `ANYPS5_POSIX_SPAWN_ROLE` | string | `core/libs/tests/GuestPosixSpawn.cpp` |  | role of the test's own copy spawned as a `posix_spawn` child, which exits or sleeps on it and otherwise fails |
+ | `ANYPS5_TEST_QUOTED_ARGV0` | presence | `core/libs/tests/GuestLoadExecHost.cpp` |  | makes the load-exec test's first argument one with quotes, a backslash and non-ASCII text |
++| `APS5_APP0_IMAGE` | string | `core/libs/prx/libc/src/AppArchive.cpp` |  | host path of a PS5 fake package or a .ffpfsc, .ffpfs, .ffpkg (UFS2) or exFAT image, read in place as the archive under /app0 below loose files; unset or empty means app0.pkg, app0.ffpfsc, app0.ffpfs, app0.ffpkg or app0.exfat beside app0 when exactly one exists; refused together with app0.zar; Windows only |
+ | `APS5_EBOOT` | string | `core/libs/prx/libSceSystemService/Export.cpp` |  | host path of the executable launched for /app0/eboot.bin; unset or empty means the running executable |
+ | `APS5_SKIP_TIMING_TESTS` | string | `core/libs/tests/PreciseWait.cpp` |  | treats the timing tests' runner as preempted, so they skip without probing the clock; an empty value or one starting with 0 leaves the probe on |
+ | `APS5_SYNC_COMPLETION_LABELS_ONLY` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | a resource read waits for the GPU only for labels whose value lands at batch completion (or queued labels), not for labels the GPU itself stores in stream order; an empty value or one starting with `0` leaves it off |
+-- 
+2.56.1.windows.1
+

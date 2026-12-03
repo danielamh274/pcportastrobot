@@ -154,6 +154,9 @@ namespace AstroHybrid.App.Services
                 }
                 catch { }
             }
+            var package = GameSetup.ReadApp0Image(runHybridPath);
+            if (!psi.EnvironmentVariables.ContainsKey("APS5_APP0_IMAGE") && package != null)
+                psi.EnvironmentVariables["APS5_APP0_IMAGE"] = package;
             var aliasesPath = Path.Combine(runHybridPath, "app0-aliases.txt");
             if (!psi.EnvironmentVariables.ContainsKey("APS5_PATH_ALIASES") && File.Exists(aliasesPath))
             {

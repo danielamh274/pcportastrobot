@@ -115,6 +115,7 @@
     <Compile Include="Services\SettingsManager.cs" />
     <Compile Include="Services\GameValidator.cs" />
     <Compile Include="Services\GameSource.cs" />
+    <Compile Include="Services\PackageReader.cs" />
     <Compile Include="Services\InlineProgress.cs" />
     <Compile Include="Services\ZArchiveReader.cs" />
     <Compile Include="Services\BuildManager.cs" />

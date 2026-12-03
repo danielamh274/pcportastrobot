@@ -166,8 +166,8 @@ namespace AstroHybrid.App.ViewModels
         {
             var dialog = new Microsoft.Win32.OpenFileDialog
             {
-                Title = "Select your Astro Bot ZArchive",
-                Filter = "ZArchive files (*.zar)|*.zar|All files (*.*)|*.*",
+                Title = "Select your Astro Bot ZArchive, package or image",
+                Filter = "Game archives (*.zar, *.pkg, *.ffpfsc, *.ffpfs, *.ffpkg, *.exfat)|*.zar;*.pkg;*.ffpfsc;*.ffpfs;*.ffpkg;*.exfat|ZArchive files (*.zar)|*.zar|PS5 fake packages (*.pkg)|*.pkg|PS5 images (*.ffpfsc, *.ffpfs, *.ffpkg, *.exfat)|*.ffpfsc;*.ffpfs;*.ffpkg;*.exfat|All files (*.*)|*.*",
                 CheckFileExists = true,
                 Multiselect = false
             };

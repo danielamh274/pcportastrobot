@@ -35,6 +35,8 @@ namespace AstroHybrid.App.Services
             CancellationToken cancellationToken = default)
         {
             progress?.Report(new ArchiveProgress(0, "Checking the selected game source...", 0, 0));
+            if (GameSource.IsArchiveFile(gamePath) && GameSource.IsImage(gamePath))
+                return await Task.Run(() => ValidatePackage(gamePath, progress, cancellationToken), cancellationToken);
             if (GameSource.IsArchiveFile(gamePath))
                 return await Task.Run(() => ValidateArchive(gamePath, progress, cancellationToken), cancellationToken);
 
@@ -228,6 +230,75 @@ namespace AstroHybrid.App.Services
                 gameInfo.IsValid = false;
                 gameInfo.ValidationError = $"ZArchive validation failed: {ex.Message}";
                 return gameInfo;
+            }
+        }
+
+        // A PS5 fake package: its listing must hold the startup layout. The startup files themselves are read when
+        // setup extracts them; the game data stays in the package and is decoded while playing.
+        private GameInfo ValidatePackage(string packagePath, IProgress<ArchiveProgress>? progress, CancellationToken cancellationToken)
+        {
+            var gameInfo = new GameInfo { Path = packagePath, LastValidated = DateTime.Now };
+            var scratch = Path.Combine(Path.GetTempPath(), "AstroHybrid-pkgcheck-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                progress?.Report(new ArchiveProgress(5, "Reading the package...", 0, 0));
+                var listing = PackageReader.List(packagePath, null, cancellationToken);
+                try { GameSource.PackageSetupPaths(listing); }
+                catch (InvalidDataException ex) { return InvalidArchive(gameInfo, ex.Message); }
+                var eboot = listing.Entries["eboot.bin"];
+                gameInfo.EbootPath = packagePath + "!/eboot.bin";
+                gameInfo.EbootSize = eboot.Size;
+                if (gameInfo.EbootSize < _minEbootSize)
+                    return InvalidArchive(gameInfo, $"eboot.bin is too small ({FormatBytes(gameInfo.EbootSize)}). Expected at least {FormatBytes(_minEbootSize)}. This may be an incomplete dump.");
+
+                var paramPath = listing.Entries.ContainsKey("sce_sys/param.json") ? "sce_sys/param.json"
+                    : listing.Entries.ContainsKey(GameSource.PackageParamJson) ? GameSource.PackageParamJson : null;
+                var wanted = new List<string>();
+                if (paramPath != null) wanted.Add(paramPath);
+                if (listing.Entries.TryGetValue("param.sfx", out var sfx) && !sfx.IsDirectory) wanted.Add("param.sfx");
+                string paramJson = "";
+                if (wanted.Count > 0)
+                {
+                    progress?.Report(new ArchiveProgress(50, "Reading the package's title information...", 0, 0));
+                    PackageReader.Extract(packagePath, scratch, wanted, null, null, cancellationToken);
+                    if (paramPath != null)
+                    {
+                        paramJson = File.ReadAllText(Path.Combine(scratch, paramPath.Replace('/', Path.DirectorySeparatorChar)));
+                        try
+                        {
+                            var (titleId, version) = GameSetup.ReadParamText(paramJson);
+                            gameInfo.TitleId = titleId;
+                            gameInfo.Version = version;
+                        }
+                        catch (Exception ex) when (ex is System.Text.Json.JsonException || ex is InvalidOperationException) { }
+                    }
+                    var sfxFile = Path.Combine(scratch, "param.sfx");
+                    if (File.Exists(sfxFile)) ParseParamSfx(File.ReadAllText(sfxFile), gameInfo);
+                }
+                if (string.IsNullOrEmpty(gameInfo.TitleId) && listing.ContentId.Length >= 16)
+                    gameInfo.TitleId = listing.ContentId.Substring(7, 9).ToUpperInvariant();
+                if (!string.IsNullOrEmpty(gameInfo.TitleId) && gameInfo.TitleId != ExpectedTitleId &&
+                    (string.IsNullOrEmpty(paramJson) || !GameSetup.IsAstroBotMetadata(paramJson)))
+                    return InvalidArchive(gameInfo, $"This package or image ({gameInfo.TitleId}) does not appear to be Astro Bot (PPSA21567 or another region of the same game).");
+                ApplyVersionStatus(gameInfo);
+                gameInfo.IsValid = true;
+                gameInfo.ValidationError = null;
+                progress?.Report(new ArchiveProgress(100, "Package or image validated successfully.", 0, 0));
+                return gameInfo;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                gameInfo.IsValid = false;
+                gameInfo.ValidationError = $"Package or image validation failed: {ex.Message}";
+                return gameInfo;
+            }
+            finally
+            {
+                try { if (Directory.Exists(scratch)) Directory.Delete(scratch, true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
         }
 

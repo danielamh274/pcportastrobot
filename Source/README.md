@@ -10,6 +10,7 @@ rerunning game setup with an older download. See [the ZAR guide](../Docs/ZAR.md)
 |---|---|
 | `Build\RunHybrid\kyty_gpu.dll` | KytyPS5 (Jetsku), tag `u59-windows-20261024-int21` (commit `744705ee1df4b0acb1af382ff5c32ca4a20aa5f7`) + `Source/kyty-hybrid/*.patch` (64 patches; 0062 is not in this release line) |
 | `Build\RunHybrid\libs\*.prx`, `astrohybrid_host.dll`, `tools\relinker.exe` | AnyPS5, upstream `main` commit `319621ba2e578bd053b0baba2877fe70520e0737` + `Source/anyps5/*.patch` (32 patches) |
+| `tools\ps5pkgx.exe` | far-ps5pkg (`3rdparty/ps5pkg` in AnyPS5, added by patch 0041), its GPL-2.0-or-later package and image core; `licenses\ps5pkg.license.txt` |
 | `AstroHybrid.exe` | `AstroHybrid.App/` in this repository |
 | `nvngx_dlss.dll`, `nvngx_dlssg.dll`, `sl.*.dll`, `NvLowLatencyVk.dll` | NVIDIA runtime files, unmodified (DLSS SDK / Streamline 2.14.16), under the licences in `licenses/` |
 | `Build\RunHybrid\anyps5-fonts\*` | Noto fonts, unmodified (SIL Open Font License) |
@@ -60,6 +61,13 @@ The original download used patches 0001–0027. Build the current runtime with a
 
 - `0028-fix-app0-archive-odx-fallback.patch`: root-relative archive lookup and exact-first `.odxb` fallback.
 - `0029-feat-libc-archive-stdio-streams.patch`: read-only libc archive streams and regression tests.
+- `0041-feat-libc-read-app0-from-a-PS5-package-or-image.patch`: a second `/app0` archive backend that reads PS5
+  fake packages and .ffpfsc/.ffpfs/.ffpkg/exFAT images in place ([Docs/PKG.md](../Docs/PKG.md)).
+  - **Submodule:** the patch adds `3rdparty/ps5pkg`, [far-ps5pkg](https://github.com/danzig666/far-ps5pkg).
+    Its package-reading core is GPL-2.0-or-later, built with `PS5PKG_GPL2_ONLY`.
+  - **`ps5pkgx.exe`:** the setup tool shipped in `tools\` is built from the same submodule.
+  - **Before building:** run `git submodule update --init --recursive` after `git am`, so the submodule is
+    fetched.
 
 ```
 git clone https://github.com/boykopovar/AnyPS5.git anyps5

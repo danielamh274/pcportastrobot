@@ -228,6 +228,8 @@ namespace AstroHybrid.App.Services
 
         private static bool HasUsableDataBackend(string installPath)
         {
+            var package = GameSetup.ReadApp0Image(installPath);
+            if (package != null) return File.Exists(package);
             var dataPath = Path.Combine(installPath, "app0", "data");
             try
             {
@@ -364,6 +366,7 @@ namespace AstroHybrid.App.Services
                 // Delete only the generated sibling entry, never a standalone source that is the same path.
                 var runtimeArchive = Path.Combine(installPath, "app0.zar");
                 if (!GameSource.SamePath(settings.GameDumpPath, runtimeArchive)) File.Delete(runtimeArchive);
+                File.Delete(Path.Combine(installPath, GameSetup.App0ImageFile));
                 foreach (var file in Directory.GetFiles(installPath, "AstroBot*.exe").Concat(Directory.GetFiles(installPath, "AstroBot*.json")))
                 {
                     File.Delete(file);

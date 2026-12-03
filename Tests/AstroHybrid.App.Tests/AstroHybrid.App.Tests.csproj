@@ -43,6 +43,7 @@
     <Compile Include="GameValidatorFolderTests.cs" />
     <Compile Include="SetupWizardViewModelTests.cs" />
     <Compile Include="GameSourceTests.cs" />
+    <Compile Include="PackageSourceTests.cs" />
     <Compile Include="ArchiveSetupTests.cs" />
     <Compile Include="BuildManagerTests.cs" />
     <Compile Include="InstallationManagerTests.cs" />
