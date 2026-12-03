@@ -1,0 +1,554 @@
+From fa7ef2f88cc00ed9fa02e6bd67fbb1b663a42129 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 04:42:25 -0300
+Subject: [PATCH] feat(hybrid): report effective render and presentation
+ resolutions
+
+---
+ CMakeLists.txt                                |   5 +
+ src/graphics/host_gpu/renderer/renderDraw.cpp |   8 +
+ .../host_gpu/renderer/resolutionStats.cpp     | 152 ++++++++++++++++++
+ .../host_gpu/renderer/resolutionStats.h       |  97 +++++++++++
+ .../presentation/performanceOverlay.cpp       |  50 ++++--
+ .../presentation/performanceOverlay.h         |   2 +-
+ .../presentation/window/swapchain.cpp         |  12 ++
+ tests/ResolutionStatsTests.cpp                |  42 +++++
+ 8 files changed, 353 insertions(+), 15 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/resolutionStats.cpp
+ create mode 100644 src/graphics/host_gpu/renderer/resolutionStats.h
+ create mode 100644 tests/ResolutionStatsTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..d381847 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1045,6 +1045,9 @@ target_include_directories(image_clear_range_tests PRIVATE "${KYTY_SOURCE_DIR}")
+ add_executable(image_gpu_keep_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ImageGpuKeepTests.cpp")
+ target_include_directories(image_gpu_keep_tests PRIVATE "${KYTY_SOURCE_DIR}")
+ 
++add_executable(resolution_stats_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ResolutionStatsTests.cpp")
++target_include_directories(resolution_stats_tests PRIVATE "${KYTY_SOURCE_DIR}")
++
+ # Register clear decoding (imageInfo.h, KYTY_CLEAR_REGISTER_WIDE); no Vulkan device.
+ add_executable(clear_register_decode_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ClearRegisterDecodeTests.cpp")
+ target_link_libraries(clear_register_decode_tests common fmt::fmt Vulkan::Headers)
+@@ -1162,6 +1165,7 @@ if(NOT KYTY_CLANG_CL)
+ endif()
+ 
+ if(BUILD_TESTING)
++	add_test(NAME resolution_stats_tests COMMAND resolution_stats_tests)
+ 	add_test(NAME emulator_user_name_cli
+ 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --user-name 1234567890123456)
+ 	add_test(NAME emulator_user_name_too_long
+@@ -2457,6 +2461,7 @@ if(BUILD_TESTING)
+ 		image_page_table_tests
+ 		image_clear_range_tests
+ 		image_gpu_keep_tests
++		resolution_stats_tests
+ 		clear_register_decode_tests
+ 		range_set_tests
+ 		memory_tracker_tests
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 3000169..e7a537a 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -39,6 +39,7 @@
+ #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/renderer/resolutionStats.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/shader/recompiler/BufferFormat.h"
+ #include "graphics/shader/recompiler/CodegenOptions.h"
+@@ -4201,6 +4202,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		      TryFsrUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
+ 		     (!Dlss::Requested() && !Fsr::Requested() && Xess::Requested() &&
+ 		      TryXessUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)))) {
++			ResolutionStats::RecordPass(*bindings.pixel, state.color_info[0],
++			                            ResolutionStats::RequestedPath());
+ 			m_run.valid        = false;
+ 			m_run_active       = false;
+ 			m_run_targets_kept = false;
+@@ -4210,6 +4213,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			return;
+ 		}
+ 	}
++	if (state.ps_active && state.color_count != 0 && bindings.pixel && bindings.pixel->runtime &&
++	    *bindings.pixel->runtime &&
++	    bindings.pixel->runtime->program->shader_hash == ResolutionStats::ASTRO_BOT_TEMPORAL_PASS) [[unlikely]] {
++		ResolutionStats::RecordPass(*bindings.pixel, state.color_info[0], ResolutionStats::Path::Game);
++	}
+ 
+ 	// KYTY_LOD_STATS_PLAIN_VARIANT: without a mip-statistics counter on any image the pixel
+ 	// program's feedback records nothing; its feedback-free variant then gives the same results
+diff --git a/src/graphics/host_gpu/renderer/resolutionStats.cpp b/src/graphics/host_gpu/renderer/resolutionStats.cpp
+new file mode 100644
+index 0000000..bd80eef
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/resolutionStats.cpp
+@@ -0,0 +1,152 @@
++#include "graphics/host_gpu/renderer/resolutionStats.h"
++
++#include "graphics/host_gpu/renderer/colorRenderTarget.h"
++#include "graphics/host_gpu/renderer/dlss.h"
++#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
++#include "graphics/host_gpu/renderer/xess.h"
++#include "graphics/presentation/performanceOverlay.h"
++
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fmt/format.h>
++#include <mutex>
++
++namespace Libs::Graphics::ResolutionStats {
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++constexpr auto LOG_INTERVAL = std::chrono::seconds(10);
++constexpr auto SAMPLE_LIFETIME = std::chrono::seconds(2);
++
++std::mutex g_mutex;
++Snapshot g_latest;
++Histogram g_histogram;
++Clock::time_point g_last_pass;
++Clock::time_point g_log_start;
++
++// ASTROHYBRID_RESOLUTION_STATS=1 additionally logs samples to stdout, even with the overlay off.
++bool LogEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("ASTROHYBRID_RESOLUTION_STATS");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	return enabled;
++}
++
++std::string Describe(Size size) {
++	return size.Valid() ? fmt::format("{}x{}", size.width, size.height) : "unknown";
++}
++
++void Print(const Presentation& present, const Histogram& histogram) {
++	std::string passes;
++	for (const auto& bin: histogram.bins) {
++		if (bin.count == 0) {
++			break;
++		}
++		const auto& pass = bin.pass;
++		passes += fmt::format(" [{} -> {}, {} (requested {}), color texture {}, target {}, samples {}]",
++		                      Describe(pass.sizes.input), Describe(pass.sizes.output), Name(pass.active),
++		                      Name(pass.requested), Describe(pass.color_texture), Describe(pass.target),
++		                      bin.count);
++	}
++	if (histogram.other != 0) {
++		passes += fmt::format(" [other samples {}]", histogram.other);
++	}
++	if (passes.empty()) {
++		passes = " [unknown]";
++	}
++	std::printf("Resolution 10s: temporal%s; video-out %s -> picture %s (%s); swapchain %s; drawable %s\n",
++	            passes.c_str(), Describe(present.video_out).c_str(), Describe(present.picture).c_str(),
++	            present.box_filter ? "box" : (present.video_out == present.picture ? "1:1 blit" : "linear blit"),
++	            Describe(present.swapchain).c_str(),
++	            Describe(present.drawable).c_str());
++	std::fflush(stdout);
++}
++
++} // namespace
++
++const char* Name(Path path) {
++	switch (path) {
++		case Path::Dlss: return "DLSS";
++		case Path::Fsr: return "FSR";
++		case Path::Xess: return "XeSS";
++		case Path::Game: return "Game TAA";
++	}
++	return "Unknown";
++}
++
++Path RequestedPath() {
++	if (Dlss::Requested()) {
++		return Path::Dlss;
++	}
++	if (Fsr::Requested()) {
++		return Path::Fsr;
++	}
++	return Xess::Requested() ? Path::Xess : Path::Game;
++}
++
++void RecordPass(const PreparedBindings& pixel, const RenderColorInfo& color, Path active) {
++	if ((!LogEnabled() && !PerformanceOverlayEnabled()) || pixel.buffer_sources.empty()) {
++		return;
++	}
++	const auto& cb = pixel.buffer_sources[0];
++	std::array<uint32_t, 8> constants {};
++	if (cb.address == 0 || cb.size < sizeof(constants)) {
++		return;
++	}
++	std::memcpy(constants.data(), reinterpret_cast<const void*>(cb.address), sizeof(constants));
++	const auto sizes = DecodeSizes(constants);
++	if (!sizes) {
++		return;
++	}
++	Size texture;
++	if (pixel.images.size() >= 2 && pixel.images[1].image_id) {
++		const auto& extent = pixel.images[1].desc.info.extent;
++		texture = {extent.width, extent.height};
++	}
++	const auto target = color.Extent();
++	const Temporal pass {*sizes, texture, {target.width, target.height}, active, RequestedPath()};
++	std::scoped_lock lock(g_mutex);
++	g_latest.temporal = pass;
++	g_last_pass = Clock::now();
++	if (LogEnabled()) {
++		g_histogram.Add(pass);
++	}
++}
++
++void RecordPresent(const Presentation& present) {
++	const bool log = LogEnabled();
++	if (!log && !PerformanceOverlayEnabled()) {
++		return;
++	}
++	std::unique_lock lock(g_mutex);
++	g_latest.present = present;
++	if (!log) {
++		return;
++	}
++	const auto now = Clock::now();
++	if (g_log_start == Clock::time_point {}) {
++		g_log_start = now;
++	}
++	if (now - g_log_start >= LOG_INTERVAL) {
++		g_log_start = now;
++		const auto histogram = g_histogram;
++		g_histogram = {};
++		lock.unlock();
++		Print(present, histogram);
++	}
++}
++
++Snapshot Read() {
++	std::scoped_lock lock(g_mutex);
++	auto snapshot = g_latest;
++	if (Clock::now() - g_last_pass > SAMPLE_LIFETIME) {
++		snapshot.temporal.reset();
++	}
++	return snapshot;
++}
++
++} // namespace Libs::Graphics::ResolutionStats
+diff --git a/src/graphics/host_gpu/renderer/resolutionStats.h b/src/graphics/host_gpu/renderer/resolutionStats.h
+new file mode 100644
+index 0000000..a7c14ab
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/resolutionStats.h
+@@ -0,0 +1,97 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RESOLUTIONSTATS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RESOLUTIONSTATS_H_
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <span>
++
++namespace Libs::Graphics {
++
++struct PreparedBindings;
++struct RenderColorInfo;
++
++namespace ResolutionStats {
++
++inline constexpr uint64_t ASTRO_BOT_TEMPORAL_PASS = 0x2936e5eca99d75e7ULL;
++
++struct Size {
++	uint32_t width = 0;
++	uint32_t height = 0;
++
++	[[nodiscard]] bool Valid() const { return width != 0 && height != 0; }
++	bool operator==(const Size&) const = default;
++};
++
++struct TemporalSizes {
++	Size input;
++	Size output;
++	bool operator==(const TemporalSizes&) const = default;
++};
++
++// The guest's temporal pass uses logical render sizes. Texture allocations can be larger.
++[[nodiscard]] inline std::optional<TemporalSizes> DecodeSizes(std::span<const uint32_t> constants) {
++	if (constants.size() < 8) {
++		return std::nullopt;
++	}
++	const TemporalSizes sizes {{constants[6], constants[7]}, {constants[4], constants[5]}};
++	if (!sizes.input.Valid() || !sizes.output.Valid()) {
++		return std::nullopt;
++	}
++	return sizes;
++}
++
++enum class Path { Game, Dlss, Fsr, Xess };
++
++struct Temporal {
++	TemporalSizes sizes;
++	Size color_texture;
++	Size target;
++	Path active = Path::Game;
++	Path requested = Path::Game;
++	bool operator==(const Temporal&) const = default;
++};
++
++struct Presentation {
++	Size video_out;
++	Size picture;
++	Size swapchain;
++	Size drawable;
++	bool box_filter = false;
++};
++
++struct Histogram {
++	struct Bin {
++		Temporal pass;
++		uint32_t count = 0;
++	};
++	std::array<Bin, 8> bins {};
++	uint32_t other = 0;
++
++	void Add(const Temporal& pass) {
++		for (auto& bin: bins) {
++			if (bin.count == 0 || bin.pass == pass) {
++				bin.pass = pass;
++				++bin.count;
++				return;
++			}
++		}
++		++other;
++	}
++};
++
++struct Snapshot {
++	std::optional<Temporal> temporal;
++	Presentation present;
++};
++
++[[nodiscard]] const char* Name(Path path);
++[[nodiscard]] Path RequestedPath();
++void RecordPass(const PreparedBindings& pixel, const RenderColorInfo& color, Path active);
++void RecordPresent(const Presentation& present);
++[[nodiscard]] Snapshot Read();
++
++} // namespace ResolutionStats
++} // namespace Libs::Graphics
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RESOLUTIONSTATS_H_
+diff --git a/src/graphics/presentation/performanceOverlay.cpp b/src/graphics/presentation/performanceOverlay.cpp
+index c2c9059..0d222e8 100644
+--- a/src/graphics/presentation/performanceOverlay.cpp
++++ b/src/graphics/presentation/performanceOverlay.cpp
+@@ -6,6 +6,7 @@
+ #include "common/hostStats.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
++#include "graphics/host_gpu/renderer/resolutionStats.h"
+ #include "imgui.h"
+ #include "kernel/memory.h"
+ 
+@@ -54,8 +55,7 @@ struct FrameWindow {
+ 	size_t                           count        = 0;
+ 	uint32_t                         flips        = 0;
+ 	float                            max_ms       = 0.0f;
+-	uint32_t                         guest_width  = 0;
+-	uint32_t                         guest_height = 0;
++	ResolutionStats::Size            configured_display {};
+ 	Clock::time_point                last_flip    = {};
+ 	Clock::time_point                window_start = {};
+ };
+@@ -67,8 +67,7 @@ struct Snapshot {
+ 	double                              max_frame_ms = 0.0;
+ 	double                              low_fps      = 0.0; // From the 99th percentile.
+ 	double                              stalled_s    = 0.0;
+-	uint32_t                            guest_width  = 0;
+-	uint32_t                            guest_height = 0;
++	ResolutionStats::Size               configured_display {};
+ 	std::array<double, COUNTER_COUNT>   rates {};
+ 	std::array<uint64_t, COUNTER_COUNT> totals {};
+ 	uint64_t                            shader_compile_peak_ns  = 0;
+@@ -528,11 +527,36 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
+ 			Row("1% low", Fmt("%.1f FPS", shown.low_fps), FrameTimeColor(1000.0 / shown.low_fps));
+ 		}
+ 		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
+-		Row("Guest output", shown.guest_width != 0
+-		                        ? Fmt("%ux%u", shown.guest_width, shown.guest_height)
+-		                        : std::string("n/a"));
+-		Row("Window", Fmt("%ux%u  %s  %u Hz", extent.width, extent.height,
+-		                  PresentModeName(Config::GetPresentMode()), Config::GetVblankFrequency()));
++		const auto resolution = ResolutionStats::Read();
++		const auto configured = shown.configured_display;
++		if (configured.Valid() && configured != resolution.present.drawable) {
++			Row("Configured display", Fmt("%ux%u", configured.width, configured.height));
++		}
++		const auto video_out = resolution.present.video_out;
++		Row("Guest video-out", video_out.Valid() ? Fmt("%ux%u", video_out.width, video_out.height)
++		                                         : std::string("Waiting for a flip"));
++		Row("Swapchain", Fmt("%ux%u  %s  %u Hz", extent.width, extent.height,
++		                     PresentModeName(Config::GetPresentMode()), Config::GetVblankFrequency()));
++		if (resolution.present.picture.Valid() && resolution.present.picture != resolution.present.swapchain) {
++			const auto picture = resolution.present.picture;
++			Row("Presented image", Fmt("%ux%u", picture.width, picture.height));
++		}
++		if (resolution.present.drawable.Valid()) {
++			const auto drawable = resolution.present.drawable;
++			Row("Window drawable", Fmt("%ux%u", drawable.width, drawable.height));
++		}
++		if (const auto& pass = resolution.temporal) {
++			const auto& [input, output] = pass->sizes;
++			Row("Temporal pass", Fmt("%ux%u -> %ux%u", input.width, input.height,
++			                         output.width, output.height));
++			const auto* active = ResolutionStats::Name(pass->active);
++			Row("Reconstruction", pass->active == pass->requested
++			                          ? std::string(active)
++			                          : Fmt("%s (%s requested)", active,
++			                                ResolutionStats::Name(pass->requested)));
++		} else {
++			Row("Temporal pass", "Waiting for a sample");
++		}
+ 		Row("Flips", Fmt("%.0f/s requested", Rate(shown, Counter::FlipsRequested)));
+ 		const auto rejected = Rate(shown, Counter::FlipsRejected);
+ 		Row("Flip queue full", Fmt("%.0f/s", rejected), rejected > 0.0 ? BAD : GOOD);
+@@ -710,7 +734,7 @@ void DrawMemoryAndIo(const Snapshot& shown) {
+ 
+ } // namespace
+ 
+-void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept {
++void PerformanceOverlayRecordFlip(uint32_t configured_width, uint32_t configured_height) noexcept {
+ 	if (!Common::DebugCounters::Enabled()) {
+ 		return;
+ 	}
+@@ -728,8 +752,7 @@ void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) n
+ 		frames.max_ms                    = std::max(frames.max_ms, ms);
+ 	}
+ 	frames.last_flip    = now;
+-	frames.guest_width  = guest_width;
+-	frames.guest_height = guest_height;
++	frames.configured_display = {configured_width, configured_height};
+ 	frames.flips++;
+ }
+ 
+@@ -813,8 +836,7 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
+ 			shown.stalled_s   = frames.last_flip == Clock::time_point {}
+ 			                        ? 0.0
+ 			                        : std::chrono::duration<double>(now - frames.last_flip).count();
+-			shown.guest_width = frames.guest_width;
+-			shown.guest_height  = frames.guest_height;
++			shown.configured_display = frames.configured_display;
+ 			frames.flips        = 0;
+ 			frames.max_ms       = 0.0f;
+ 			frames.window_start = now;
+diff --git a/src/graphics/presentation/performanceOverlay.h b/src/graphics/presentation/performanceOverlay.h
+index 8b7b318..f1001ef 100644
+--- a/src/graphics/presentation/performanceOverlay.h
++++ b/src/graphics/presentation/performanceOverlay.h
+@@ -10,7 +10,7 @@ namespace Libs::Graphics {
+ struct GraphicContext;
+ 
+ // Called for each main-bus guest flip, with the guest's video-out size.
+-void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept;
++void PerformanceOverlayRecordFlip(uint32_t configured_width, uint32_t configured_height) noexcept;
+ 
+ [[nodiscard]] bool PerformanceOverlayEnabled() noexcept;
+ void               TogglePerformanceOverlay() noexcept;
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index 901a390..4d98290 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -12,6 +12,7 @@
+ #include "graphics/host_gpu/renderer/fsr.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/renderer/resolutionStats.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ #include "graphics/presentation/window/lowLatency.h"
+ #include "graphics/presentation/openxrHeadset.h"
+@@ -1070,6 +1071,7 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	auto       vk_command      = command.Handle();
+ 	const bool draw_overlay    = overlay.frame != nullptr;
+ 	const bool draw_attachment = draw_overlay || draw_system_overlay;
++	vk::Extent2D picture_extent = m_extent;
+ 	// KYTY_PRESENT_BOX_DOWNSCALE: shrinking by less than 2x draws with PresentFilter instead of
+ 	// the blit (windowInternal.h).
+ 	const vk::Extent2D source_extent =
+@@ -1147,12 +1149,22 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 		vk_command.blitImage(source->image.image, vk::ImageLayout::eTransferSrcOptimal,
+ 		                     m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal, 1,
+ 		                     &region, vk::Filter::eLinear);
++		picture_extent = vk::Extent2D {
++		    static_cast<uint32_t>(region.dstOffsets[1].x - region.dstOffsets[0].x),
++		    static_cast<uint32_t>(region.dstOffsets[1].y - region.dstOffsets[0].y)};
+ 	} else {
+ 		const vk::ClearColorValue black {};
+ 		vk_command.clearColorImage(m_images[m_image_index], vk::ImageLayout::eTransferDstOptimal,
+ 		                           &black, 1, &to_transfer.subresourceRange);
+ 	}
+ 
++	if (source != nullptr) {
++		ResolutionStats::RecordPresent({{source_extent.width, source_extent.height},
++		                                {picture_extent.width, picture_extent.height},
++		                                {m_extent.width, m_extent.height},
++		                                {m_window_extent.width, m_window_extent.height}, filtered});
++	}
++
+ 	// ASTROHYBRID_FSRFG (renderer/fsr.h): FSR's swapchain takes its images in the shader-read
+ 	// layout (it copies or composes them into the driver's swapchain image itself).
+ 	const bool fsr_swapchain  = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
+diff --git a/tests/ResolutionStatsTests.cpp b/tests/ResolutionStatsTests.cpp
+new file mode 100644
+index 0000000..1909c89
+--- /dev/null
++++ b/tests/ResolutionStatsTests.cpp
+@@ -0,0 +1,42 @@
++#include "graphics/host_gpu/renderer/resolutionStats.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace {
++
++using namespace Libs::Graphics::ResolutionStats;
++
++void Check(bool condition, const char* description) {
++	if (!condition) {
++		std::fprintf(stderr, "ResolutionStatsTests: failed: %s\n", description);
++		std::exit(1);
++	}
++}
++
++} // namespace
++
++int main() {
++	constexpr std::array<uint32_t, 8> constants {0, 0, 0, 0, 3440, 1440, 2304, 968};
++	const auto sizes = DecodeSizes(constants);
++	Check(sizes == TemporalSizes {{2304, 968}, {3440, 1440}}, "input and output order");
++	Check(!DecodeSizes(std::span(constants).first(7)), "truncated constants");
++	auto zeroed = constants;
++	zeroed[5] = 0;
++	Check(!DecodeSizes(zeroed), "uninitialised output height");
++
++	Histogram histogram;
++	const Temporal fallback {*sizes, {2368, 976}, {3440, 1440}, Path::Game, Path::Dlss};
++	auto replaced = fallback;
++	replaced.active = Path::Dlss;
++	histogram.Add(fallback);
++	histogram.Add(replaced);
++	histogram.Add(fallback);
++	Check(histogram.bins[0].count == 2 && histogram.bins[1].count == 1, "replacements and fallback");
++	for (uint32_t i = 0; i < 7; ++i) {
++		auto tier = replaced;
++		tier.sizes.input.width += 64 * (i + 1);
++		histogram.Add(tier);
++	}
++	Check(histogram.other == 1, "bounded window counts overflow");
++}
+-- 
+2.56.1.windows.2
+
