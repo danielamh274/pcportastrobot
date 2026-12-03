@@ -1,0 +1,1603 @@
+From bbc0b39e8563048326ce6bdb7948c87032605780 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 17:40:22 -0300
+Subject: [PATCH] perf(cp): backport int22 Common::StaticOnce
+ (KYTY_STATIC_ONCE_FAST) across CP hot paths
+
+---
+ src/common/liveSwitch.cpp                     |   9 ++
+ src/common/staticOnce.h                       |  90 +++++++++++
+ .../guest_gpu/command_processor/cpOps.cpp     |  25 ++-
+ src/graphics/guest_gpu/graphicsRun.cpp        | 151 ++++++++++++------
+ src/graphics/host_gpu/pageManager.cpp         |  19 ++-
+ .../host_gpu/renderer/cache/bufferCache.cpp   |  91 +++++++----
+ .../host_gpu/renderer/commandScheduler.cpp    |   7 +-
+ .../host_gpu/renderer/drawPrep/drawPrep.cpp   |  67 +++++---
+ .../host_gpu/renderer/drawPrep/drawRun.cpp    |  19 ++-
+ .../renderer/drawPrep/repeatTrace.cpp         |   7 +-
+ .../renderer/pipeline/descriptors.cpp         |  49 ++++--
+ .../renderer/pipeline/textureBindingMemo.cpp  |  19 ++-
+ .../host_gpu/renderer/renderContext.cpp       |   7 +-
+ src/graphics/host_gpu/renderer/renderDraw.cpp |  31 ++--
+ tests/LiveSwitchTests.cpp                     |  51 ++++++
+ 15 files changed, 482 insertions(+), 160 deletions(-)
+ create mode 100644 src/common/staticOnce.h
+
+diff --git a/src/common/liveSwitch.cpp b/src/common/liveSwitch.cpp
+index b5290be..1ff8fcc 100644
+--- a/src/common/liveSwitch.cpp
++++ b/src/common/liveSwitch.cpp
+@@ -391,6 +391,15 @@ Switch g_test_cp_spin_us("KYTY_LIVE_TEST_CP_SPIN_US", [](const char* value) -> i
+ 
+ } // namespace
+ 
++} // namespace Live
++
++// KYTY_STATIC_ONCE_FAST (common/staticOnce.h; live, default 1).
++namespace Common::StaticOnceDetail {
++Live::Switch g_fast("KYTY_STATIC_ONCE_FAST", Live::ParseDefaultOn);
++} // namespace Common::StaticOnceDetail
++
++namespace Live {
++
+ int64_t ParseDefaultOn(const char* value) {
+ 	return value == nullptr || std::strcmp(value, "0") != 0 ? 1 : 0;
+ }
+diff --git a/src/common/staticOnce.h b/src/common/staticOnce.h
+new file mode 100644
+index 0000000..b79820b
+--- /dev/null
++++ b/src/common/staticOnce.h
+@@ -0,0 +1,90 @@
++#ifndef KYTY_COMMON_STATICONCE_H_
++#define KYTY_COMMON_STATICONCE_H_
++
++#include "common/liveSwitch.h"
++
++#include <atomic>
++#include <cstdlib>
++#include <mutex>
++#include <new>
++#include <type_traits>
++#include <utility>
++
++namespace Common {
++
++// A function-local value computed once, without the thread-safe static's guard on every call.
++//
++// `static const T x = init();` inside a function is a thread-safe static: under the MSVC ABI
++// (clang-cl) every call compares the guard with a thread-local epoch (a TLS index load, the thread's
++// TLS block and the epoch), before the value is read. On the command processor of Astro's Playroom
++// (GPU Jungle, ~10,000 draws per flip) 0.51 ms per flip of its sampled time sat on those guard lines
++// of about a hundred gates (environment switches read on every draw).
++//
++//   static constinit Common::StaticOnce<bool> on_once;
++//   const bool on = on_once.Get([] { return ...; });
++//
++// The object is constant-initialized (no guard of its own); Get() reads a state byte (acquire, a
++// plain load on x86) and the value. The first call runs `init` exactly once under a mutex, as the
++// thread-safe static did (side effects such as a log line happen once). T needs no default
++// constructor; it is never destroyed (like most such gates' values, it lives until the process ends).
++//
++// KYTY_STATIC_ONCE_FAST (live, default 1): 0 restores the old per-call cost (a thread-safe static guard
++// check is made on every Get, so a same-boot A/B measures what the guards cost); 1 skips it.
++namespace StaticOnceDetail {
++extern Live::Switch g_fast; // liveSwitch.cpp
++} // namespace StaticOnceDetail
++
++[[nodiscard]] inline bool StaticOnceFast() noexcept {
++	return StaticOnceDetail::g_fast.Get() != 0;
++}
++
++// The old cost, for the A/B: one thread-safe static's guard check (its initializer is not a constant,
++// and the value is kept alive, so the guard is not folded away).
++inline void StaticOnceLegacyGuard() noexcept {
++	static const bool guard = std::getenv("KYTY_STATIC_ONCE_FAST") == nullptr;
++#if defined(__clang__) || defined(__GNUC__)
++	__asm__ __volatile__("" : : "r"(guard));
++#else
++	volatile bool sink = guard;
++	(void)sink;
++#endif
++}
++
++template <typename T>
++class StaticOnce {
++public:
++	constexpr StaticOnce() noexcept {} // NOLINT(modernize-use-equals-default): constinit
++
++	StaticOnce(const StaticOnce&)            = delete;
++	StaticOnce& operator=(const StaticOnce&) = delete;
++
++	template <typename Init>
++	[[nodiscard]] const T& Get(Init&& init) {
++		if (!StaticOnceFast()) {
++			StaticOnceLegacyGuard();
++		}
++		if (m_state.load(std::memory_order_acquire) != 0) [[likely]] {
++			return *std::launder(reinterpret_cast<const T*>(m_storage));
++		}
++		return Slow(std::forward<Init>(init));
++	}
++
++private:
++	template <typename Init>
++	const T& Slow(Init&& init) {
++		static std::mutex mutex; // first calls only
++		std::lock_guard lock(mutex);
++		if (m_state.load(std::memory_order_relaxed) == 0) {
++			::new (static_cast<void*>(m_storage)) T(init());
++			m_state.store(1, std::memory_order_release);
++		}
++		return *std::launder(reinterpret_cast<const T*>(m_storage));
++	}
++
++	std::atomic<uint8_t> m_state {0};
++	alignas(T) unsigned char m_storage[sizeof(T)] {};
++};
++
++} // namespace Common
++
++#endif // KYTY_COMMON_STATICONCE_H_
+diff --git a/src/graphics/guest_gpu/command_processor/cpOps.cpp b/src/graphics/guest_gpu/command_processor/cpOps.cpp
+index 8ac843d..37151de 100644
+--- a/src/graphics/guest_gpu/command_processor/cpOps.cpp
++++ b/src/graphics/guest_gpu/command_processor/cpOps.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/guest_gpu/command_processor/cpOps.h"
++#include "common/staticOnce.h"
+ 
+ #include <cstdlib>
+ #include <cstring>
+@@ -16,7 +17,7 @@ const char* EnvValue(const char* name) {
+ } // namespace
+ 
+ Mode ConfiguredMode() {
+-	static const Mode mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = EnvValue("KYTY_CP_SEQ");
+ 		if (value == nullptr || std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0) {
+ 			return Mode::Off;
+@@ -29,18 +30,22 @@ Mode ConfiguredMode() {
+ 		}
+ 		EXIT("KYTY_CP_SEQ must be 0, inline or 1 (got '%s')\n", value);
+ 		return Mode::Off;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const Mode& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+ int VerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = EnvValue("KYTY_CP_SEQ_VERIFY");
+ 		if (value == nullptr || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -50,7 +55,7 @@ bool PacketHashing() {
+ }
+ 
+ int PrefetchMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = EnvValue("KYTY_CP_SEQ_PREFETCH");
+ 		if (value == nullptr || std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0) {
+ 			return 0;
+@@ -63,16 +68,20 @@ int PrefetchMode() {
+ 		}
+ 		EXIT("KYTY_CP_SEQ_PREFETCH must be 0, 1 or mismatch (got '%s')\n", value);
+ 		return 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+ uint32_t PrefetchDraws() {
+-	static const uint32_t draws = [] {
++	static constexpr auto draws_init = [] {
+ 		const auto* value = EnvValue("KYTY_CP_SEQ_PREFETCH_DRAWS");
+ 		const auto  parsed = value != nullptr ? std::strtoul(value, nullptr, 10) : 16ul;
+ 		return static_cast<uint32_t>(parsed < 1ul ? 1ul : (parsed > 1024ul ? 1024ul : parsed));
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(draws_init())>> draws_once;
++	const uint32_t& draws = draws_once.Get(draws_init);
+ 	return draws;
+ }
+ 
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 3b0cb99..f604136 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/guest_gpu/graphicsRun.h"
++#include "common/staticOnce.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ 
+ #include "common/assert.h"
+@@ -116,10 +117,12 @@ static_assert(offsetof(DrawIndexedIndirectArgs, instance_count) == IndirectInsta
+ 
+ // KYTY_NATIVE_INDIRECT=0 keeps every indirect draw on CPU-read arguments.
+ static bool NativeIndirectEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_NATIVE_INDIRECT");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -131,20 +134,24 @@ static bool NativeIndirectEnabled() {
+ // the camera. The host indirect path has no per-record SGPR, so such multi-draws of more than one
+ // record take the CPU path (which reads the records).
+ static bool IndirectDrawIndexEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_INDIRECT_DRAW_INDEX");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+ // KYTY_INDIRECT_VALIDATE=1 (diagnostic): also read native arguments on the CPU, which drains
+ // the GPU, and log where the native and CPU-read draws would differ.
+ static bool IndirectValidateEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_INDIRECT_VALIDATE");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -203,10 +210,12 @@ static bool GraphicsRunDebugDumpEnabled() {
+ // before sleeping it spins for KYTY_CP_BLOCKED_SPIN_US (default 50) retrying blocked queues,
+ // which catches guest CPU writes (not observable otherwise) that follow shortly.
+ static bool CpWakeupsEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_CP_WAKEUPS");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -437,10 +446,12 @@ bool GuestGpu::HasRunnableComputeWork() {
+ // that frame's refraction copy and water draw once graphics slices could yield
+ // (KYTY_GFX_SLICE_DRAWS): white or opaque water.
+ static bool FrameFenceEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_FRAME_FENCE");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -633,13 +644,15 @@ void GuestGpu::SubmitFlipPreparation(uint64_t request_id) {
+ // releases it, and waits only until the CP has completed every submission admitted before the
+ // previous Done: at most two guest frames in flight on the CP.
+ static bool DoneBounded() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_AGC_DONE_MODE");
+ 		const bool  on    = value == nullptr || std::strcmp(value, "idle") != 0;
+ 		std::printf("Kyty AgcSuspendPoint: %s (KYTY_AGC_DONE_MODE)\n",
+ 		            on ? "bounded (two frames in flight)" : "wait for idle");
+ 		return on;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -849,11 +862,13 @@ void CommandProcessor::BufferInit() {
+ // command buffers cost the command processor fewer ends, begins and state re-emissions; the GPU
+ // gets the same work in larger pieces. BryanKAdams' fork batches label submits the same way (2 ms).
+ static uint64_t SubmitMinIntervalNs() {
+-	static const uint64_t ns = [] {
++	static constexpr auto ns_init = [] {
+ 		const char* value  = std::getenv("KYTY_SUBMIT_MIN_INTERVAL_US");
+ 		const auto  parsed = value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+ 		return std::min<uint64_t>(parsed, 1'000'000ull) * 1000u;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(ns_init())>> ns_once;
++	const uint64_t& ns = ns_once.Get(ns_init);
+ 	return ns;
+ }
+ // GPU thread (every command processor runs there): the last submit, with the interval on.
+@@ -1135,10 +1150,12 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
+ // WAIT_REG_MEM addresses (passed through a split-mode label, or suspended).
+ static void LogCpAddress(const char* kind, uint64_t address, uint64_t value, uint64_t size,
+                          uint32_t queue) {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* v = std::getenv("KYTY_CP_WRITE_LOG");
+ 		return v != nullptr && std::strcmp(v, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	if (!enabled) {
+ 		return;
+ 	}
+@@ -1257,10 +1274,12 @@ static bool LabelCompletionMode();
+ // ahead of the GPU in split mode; prints the first 32 addresses per kind and totals every 1000.
+ enum class CpAheadKind : uint32_t { WriteData, WriteDataDeferred, FlipLabel, FlipLabelDeferred, Count };
+ static void NoteCpAhead(CpAheadKind kind, uint64_t address, uint64_t value) {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* v = std::getenv("KYTY_CP_AHEAD_LOG");
+ 		return v != nullptr && std::strcmp(v, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	if (!enabled) {
+ 		return;
+ 	}
+@@ -1280,10 +1299,12 @@ static void NoteCpAhead(CpAheadKind kind, uint64_t address, uint64_t value) {
+ // hardware order and not before the GPU got there. KYTY_LABEL_SPLIT_WRITE_DATA=0: written at once
+ // (the pending label's write is then skipped if a CP wait passed on it).
+ static bool SplitWriteDataDeferred() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* v = std::getenv("KYTY_LABEL_SPLIT_WRITE_DATA");
+ 		return LabelSplitMode() && (v == nullptr || std::strcmp(v, "0") != 0);
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -1309,10 +1330,12 @@ void CommandProcessor::ExecWriteData(const CpSeq::WriteDataOp& op, const uint32_
+ 	// KYTY_WRITE_DATA_GPU (default on): a destination owned by recorded-but-unexecuted GPU work is
+ 	// written on the GPU timeline, after that work, instead of by the CPU now (which drained the
+ 	// GPU through a fault, or was later overwritten by the GPU data's readback).
+-	static const bool gpu_writes = [] {
++	static constexpr auto gpu_writes_init = [] {
+ 		const auto* value = std::getenv("KYTY_WRITE_DATA_GPU");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(gpu_writes_init())>> gpu_writes_once;
++	const bool& gpu_writes = gpu_writes_once.Get(gpu_writes_init);
+ 	if (gpu_writes) {
+ 		const auto address = reinterpret_cast<uint64_t>(dst);
+ 		auto&      cache   = m_renderer.GetBufferCache();
+@@ -2354,10 +2377,12 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t
+ // without draining the GPU first. ReadGuestForCp still synchronizes GPU-written bytes, but labels
+ // deferred to completion are not run before the read.
+ static bool PredicationNoDrain() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_PREDICATION_NO_DRAIN");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -3243,10 +3268,12 @@ void CommandProcessor::ExecDrawAuto(const CpSeq::DrawAutoOp& op) {
+ // default ("suspend") only the waiting queue is suspended, like WAIT_REG_MEM, and retried when
+ // a flip completes (NotifyGpuProgress) or the scheduler's blocked-queue timeout passes.
+ static bool FlipWaitSuspends() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_FLIP_WAIT_MODE");
+ 		return value == nullptr || std::strcmp(value, "block") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -3298,15 +3325,17 @@ CpSeq::Result CommandProcessor::ExecWaitFlipDone(const CpSeq::WaitFlipDoneOp& op
+ // (WAIT_REG_MEM) see each value at record time (GuestGpu::CpVisibleLabelValue), as in "record":
+ // guest CPU threads cannot run ahead of the GPU, and the CP does not stall on GPU round trips.
+ static bool LabelSplitMode() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_LABEL_MODE");
+ 		return value != nullptr && std::strcmp(value, "split") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+ static bool LabelCompletionMode() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_LABEL_MODE");
+ 		const bool  split = LabelSplitMode();
+ 		const bool  on    = split || (value != nullptr && std::strcmp(value, "completion") == 0);
+@@ -3314,7 +3343,9 @@ static bool LabelCompletionMode() {
+ 		            split ? "completion, CP waits see them at record time"
+ 		                  : (on ? "completion" : "record time"));
+ 		return on;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -3327,7 +3358,7 @@ static bool LabelRangeSelected(uint64_t address, uint64_t value, uint32_t size)
+ 		uint64_t lo;
+ 		uint64_t hi;
+ 	};
+-	static const std::vector<Range> ranges = [] {
++	static constexpr auto ranges_init = [] {
+ 		std::vector<Range> list;
+ 		const auto*        text = std::getenv("KYTY_LABEL_COMPLETION_RANGES");
+ 		for (const char* p = text; p != nullptr && *p != 0;) {
+@@ -3344,11 +3375,15 @@ static bool LabelRangeSelected(uint64_t address, uint64_t value, uint32_t size)
+ 			p = (end != nullptr && *end == ',') ? end + 1 : nullptr;
+ 		}
+ 		return list;
+-	}();
+-	static const bool log = [] {
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(ranges_init())>> ranges_once;
++	const std::vector<Range>& ranges = ranges_once.Get(ranges_init);
++	static constexpr auto log_init = [] {
+ 		const auto* value = std::getenv("KYTY_LABEL_ADDR_LOG");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(log_init())>> log_once;
++	const bool& log = log_once.Get(log_init);
+ 	if (log) {
+ 		static std::mutex                   mutex;
+ 		static std::unordered_set<uint64_t> seen;
+@@ -3377,18 +3412,22 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+ 	(void)address;
+ 	// KYTY_LABEL_COMPLETION_INTERRUPTS=1 (diagnostic): labels that also raise an end-of-pipe
+ 	// interrupt are written at completion.
+-	static const bool interrupts_at_completion = [] {
++	static constexpr auto interrupts_at_completion_init = [] {
+ 		const auto* value = std::getenv("KYTY_LABEL_COMPLETION_INTERRUPTS");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(interrupts_at_completion_init())>> interrupts_at_completion_once;
++	const bool& interrupts_at_completion = interrupts_at_completion_once.Get(interrupts_at_completion_init);
+ 	const bool selected =
+ 	    LabelRangeSelected(address, value, size) || (interrupts_at_completion && interrupt);
+ 	// KYTY_LABEL_COMPLETION_NOORDER=1 (diagnostic): labels outside the ranges stay at record time
+ 	// even while a selected one is pending, so a range bisect does not defer everything after it.
+-	static const bool no_order = [] {
++	static constexpr auto no_order_init = [] {
+ 		const auto* value = std::getenv("KYTY_LABEL_COMPLETION_NOORDER");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(no_order_init())>> no_order_once;
++	const bool& no_order = no_order_once.Get(no_order_init);
+ 	const bool ordered = !proxy && !all && !selected && !no_order && gpu.HasDeferredLabels();
+ 	if (!proxy && !all && !selected && !ordered) {
+ 		return false;
+@@ -3478,10 +3517,12 @@ bool CommandProcessor::TryDeferLabel(void* dst, uint64_t value, uint32_t size, b
+ // interrupt selector made Kyty skip it (graphics INT_SEL=1, RELEASE_MEM INT_SEL=4 with a data
+ // selection); "count" only counts them, as before.
+ static bool DroppedLabelsWritten() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_EOP_DROPPED_LABELS");
+ 		return value == nullptr || std::strcmp(value, "count") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -3550,10 +3591,12 @@ bool CommandProcessor::WriteReleaseMemDroppedData(void* dst, uint64_t value, uin
+ // draining the GPU (SynchronizeGpu) and reading GDS at record time. Default "sync" until the
+ // counters show this path is frequent enough to matter (FrameEvent.GdsEopReads).
+ static bool GdsEopDeferEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_GDS_EOP_MODE");
+ 		return value != nullptr && std::strcmp(value, "defer") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -3709,10 +3752,12 @@ void CommandProcessor::WriteAtEndOfPipe(uint32_t cache_policy, uint32_t event_wr
+ 				// KYTY_LABEL_MODE=completion/split: deferred label writes run on the GPU thread, so
+ 				// an interrupt-only end-of-pipe event goes there too, after the labels before it
+ 				// (it could wake the guest before they were visible). KYTY_LABEL_ORDERED_INTERRUPTS=0.
+-				static const bool ordered_interrupts = [] {
++				static constexpr auto ordered_interrupts_init = [] {
+ 					const auto* v = std::getenv("KYTY_LABEL_ORDERED_INTERRUPTS");
+ 					return LabelCompletionMode() && (v == nullptr || std::strcmp(v, "0") != 0);
+-				}();
++				};
++				static constinit Common::StaticOnce<std::remove_cvref_t<decltype(ordered_interrupts_init())>> ordered_interrupts_once;
++				const bool& ordered_interrupts = ordered_interrupts_once.Get(ordered_interrupts_init);
+ 				if (ordered_interrupts) {
+ 					auto*     renderer = &m_renderer;
+ 					auto&     gpu      = m_renderer.GetGpu();
+@@ -4288,10 +4333,12 @@ void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache
+ // KYTY_LABEL_MODE=completion/split: a flip's end-of-pipe label is written at completion like any
+ // other label (it was written at record time). KYTY_LABEL_SPLIT_FLIPS=0 restores that.
+ bool CommandProcessor::DeferFlipLabel(void* dst, uint32_t value, bool interrupt) {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* v = std::getenv("KYTY_LABEL_SPLIT_FLIPS");
+ 		return LabelCompletionMode() && (v == nullptr || std::strcmp(v, "0") != 0);
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	if (!enabled || dst == nullptr) {
+ 		return false;
+ 	}
+@@ -4436,7 +4483,7 @@ void CommandProcessor::SynchronizeGpu() {
+ // KYTY_CP_SEQ_RING_KB (default 512): the op ring of inline mode. The largest record (a
+ // WRITE_DATA of 16383 dwords) needs at least 256 KiB.
+ static uint64_t OpRingBytes() {
+-	static const uint64_t bytes = [] {
++	static constexpr auto bytes_init = [] {
+ 		const auto* value  = std::getenv("KYTY_CP_SEQ_RING_KB");
+ 		const auto  parsed = value != nullptr ? std::strtoul(value, nullptr, 10) : 512ul;
+ 		uint64_t    size   = 256u << 10u;
+@@ -4444,7 +4491,9 @@ static uint64_t OpRingBytes() {
+ 			size <<= 1u;
+ 		}
+ 		return size;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(bytes_init())>> bytes_once;
++	const uint64_t& bytes = bytes_once.Get(bytes_init);
+ 	return bytes;
+ }
+ 
+@@ -4527,10 +4576,12 @@ struct CpOpStats {
+ 	uint64_t              last_print_ns = 0;
+ };
+ bool CpOpStatsEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_CP_OP_STATS");
+ 		return value != nullptr && value[0] == '1';
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ uint64_t CpOpStatsNowNs() {
+diff --git a/src/graphics/host_gpu/pageManager.cpp b/src/graphics/host_gpu/pageManager.cpp
+index f43c4c9..c457669 100644
+--- a/src/graphics/host_gpu/pageManager.cpp
++++ b/src/graphics/host_gpu/pageManager.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/pageManager.h"
++#include "common/staticOnce.h"
+ 
+ #include "common/alignment.h"
+ #include "common/astroHybrid.h"
+@@ -194,10 +195,12 @@ Live::Switch g_defer_cowatch("KYTY_DEFER_PROTECTS_COWATCH", Live::ParseDefaultOn
+ // write the co-watcher, e.g. an image, never learns about). Expensive: a 4 KiB hash per page at
+ // each point. =N hashes only every Nth page that becomes pending (co-watched pages always).
+ uint64_t WindowAuditSample() {
+-	static const uint64_t sample = [] {
++	static constexpr auto sample_init = [] {
+ 		const auto* value = std::getenv("KYTY_DEFER_PROTECTS_WINDOW_AUDIT");
+ 		return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(sample_init())>> sample_once;
++	const uint64_t& sample = sample_once.Get(sample_init);
+ 	return sample;
+ }
+ bool WindowAuditEnabled() {
+@@ -247,10 +250,12 @@ uint64_t AuditHashPage(uint64_t address) noexcept {
+ // the pages that race are only counted (race_pages) and the update then leaves them looser than
+ // their counts (lost_pages).
+ bool DeferRaceOld() {
+-	static const bool old = [] {
++	static constexpr auto old_init = [] {
+ 		const auto* value = std::getenv("KYTY_DEFER_PROTECTS_RACE");
+ 		return value != nullptr && std::strcmp(value, "old") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(old_init())>> old_once;
++	const bool& old = old_once.Get(old_init);
+ 	return old;
+ }
+ std::atomic<uint32_t> g_dp_logged {0};
+@@ -1358,10 +1363,12 @@ PageManager::ThreadProtectTotals PageManager::ThreadProtects() noexcept {
+ }
+ 
+ void PageManager::NoteCpFlip() noexcept {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_DEFER_PROTECTS_STATS");
+ 		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	if (!enabled) {
+ 		return;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index b8b4737..cc4379c 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
++#include "common/staticOnce.h"
+ 
+ #include "common/alignment.h"
+ #include "common/assert.h"
+@@ -193,13 +194,15 @@ bool BdaHotSyncEnabled() {
+ // (BdaSyncHotVerifyMismatches, expected 0); "exit" stops on the first one. Diagnostic: it costs
+ // the full scans again.
+ int BdaHotSyncVerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = std::getenv("KYTY_BDA_HOT_SYNC_VERIFY");
+ 		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -229,10 +232,12 @@ int BdaDirtyLogVerifyMode() {
+ // KYTY_UPLOAD_BATCH_SCOPED_FLUSH=0 restores recording every pending barrier at the end of each
+ // outermost UploadBatch scope, even when the scope queued no upload.
+ bool UploadBatchScopedFlushEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_UPLOAD_BATCH_SCOPED_FLUSH");
+ 		return value == nullptr || !(value[0] == '0' && value[1] == '\0');
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -245,10 +250,12 @@ bool SideReadbackEnabled() {
+ // GPU-thread reads (CP reads of GPU-written data, GPU-thread faults) also use side copies and wait
+ // for them in place, unless KYTY_READBACK_SIDE_GPU_THREAD is "0" (then they always drain).
+ bool SideReadbackGpuThreadEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_READBACK_SIDE_GPU_THREAD");
+ 		return value == nullptr || !(value[0] == '0' && value[1] == '\0');
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -336,10 +343,12 @@ int64_t ParseReadFaultPublished(const char* value) {
+ Live::Switch g_read_fault_published("KYTY_READ_FAULT_PUBLISHED", ParseReadFaultPublished);
+ 
+ uint32_t ReadFaultPublishedFrames() {
+-	static const uint32_t frames = [] {
++	static constexpr auto frames_init = [] {
+ 		const auto* value = std::getenv("KYTY_READ_FAULT_PUBLISHED_FRAMES");
+ 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 2u;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(frames_init())>> frames_once;
++	const uint32_t& frames = frames_once.Get(frames_init);
+ 	return frames;
+ }
+ 
+@@ -433,10 +442,12 @@ uint64_t CountMergedRegions(std::span<const vk::BufferCopy> copies, uint64_t gap
+ // (and the regions a 64 KiB gap would give) per CP flip.
+ void RecordReadbackRegions(std::span<const vk::BufferCopy> ranges,
+                            std::span<const vk::BufferCopy> regions) {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_READBACK_REGION_LOG");
+ 		return value != nullptr && value[0] == '1';
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	if (!enabled) {
+ 		return;
+ 	}
+@@ -670,13 +681,15 @@ bool StreamDirectReadEnabled() {
+ }
+ 
+ int RangeMemoVerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = std::getenv("KYTY_BUFFER_RANGE_MEMO_VERIFY");
+ 		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -691,23 +704,27 @@ bool RelaxedQueriesEnabled() {
+ // KYTY_BINDING_EPOCH_MEMO (default on; =0 off): read bindings reused within a sync epoch
+ // (BufferCache::BindingMemo).
+ bool BindingEpochMemoEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_BINDING_EPOCH_MEMO");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+ // KYTY_BINDING_EPOCH_MEMO_VERIFY=1|exit: every hit also runs the normal path
+ // (BufferCache::VerifyBindingHit).
+ int BindingEpochMemoVerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = std::getenv("KYTY_BINDING_EPOCH_MEMO_VERIFY");
+ 		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -757,13 +774,15 @@ bool FalseSharingWritesEnabled() {
+ // KYTY_BDA_SYNC_EPOCH_VERIFY=1|exit: every skipped BDA pass runs anyway and counts the pages the
+ // skip would have missed that no guest write explains (BufferCache::VerifyBdaEpochSkip).
+ int BdaEpochVerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = std::getenv("KYTY_BDA_SYNC_EPOCH_VERIFY");
+ 		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -771,13 +790,15 @@ int BdaEpochVerifyMode() {
+ // the transitions other threads can make in between (a page turning CPU-dirty, a GPU-dirty page
+ // published) may separate them, and only while the range's mutation serials moved.
+ int RelaxedVerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = std::getenv("KYTY_TRACKER_RELAXED_VERIFY");
+ 		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -786,7 +807,7 @@ int RelaxedVerifyMode() {
+ // window loses GPU ownership, so a smaller window downloads fewer bytes per fault but makes a
+ // CPU writer walking a larger GPU-written range drain the GPU once per window instead.
+ uint64_t WriteFaultWindow() {
+-	static const uint64_t window = []() -> uint64_t {
++	static constexpr auto window_init = []() -> uint64_t {
+ 		constexpr uint64_t Default = 512 * 1024;
+ 		const auto*        value   = std::getenv("KYTY_WRITE_FAULT_WINDOW_KB");
+ 		if (value == nullptr) {
+@@ -798,7 +819,9 @@ uint64_t WriteFaultWindow() {
+ 			return Default;
+ 		}
+ 		return kib * 1024;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(window_init())>> window_once;
++	const uint64_t& window = window_once.Get(window_init);
+ 	return window;
+ }
+ 
+@@ -1484,10 +1507,12 @@ void BufferCache::ForEachPublishedPart(uint64_t address, uint64_t size, Emit&& e
+ // Idea from BryanKAdams/KytyPS5 a25a2b9 (measured there on ReBAR; this machine has ReBAR off, so
+ // the ring sits in the 256 MiB BAR window today).
+ static bool StreamRingHostEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_STREAM_RING_HOST");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -1892,10 +1917,12 @@ public:
+ 
+ private:
+ 	static uint32_t MaxLines() {
+-		static const uint32_t lines = [] {
++		static constexpr auto lines_init = [] {
+ 			const auto* value = std::getenv("KYTY_READ_FAULT_DIAG_LINES");
+ 			return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 4000u;
+-		}();
++		};
++		static constinit Common::StaticOnce<std::remove_cvref_t<decltype(lines_init())>> lines_once;
++		const uint32_t& lines = lines_once.Get(lines_init);
+ 		return lines;
+ 	}
+ 
+@@ -5893,7 +5920,7 @@ namespace {
+ enum class BdaWritesMode { Off, On, Verify };
+ 
+ BdaWritesMode GetBdaWritesMode() {
+-	static const BdaWritesMode mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = std::getenv("KYTY_BDA_WRITES");
+ 		// On by default, like CodegenOptions::bda_writes (KYTY_BDA_WRITES=0 turns both off).
+ 		if (value == nullptr || value[0] == '\0') {
+@@ -5903,7 +5930,9 @@ BdaWritesMode GetBdaWritesMode() {
+ 			return BdaWritesMode::Off;
+ 		}
+ 		return std::strcmp(value, "verify") == 0 ? BdaWritesMode::Verify : BdaWritesMode::On;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const BdaWritesMode& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -5975,10 +6004,12 @@ void BufferCache::PrepareBdaWrites() {
+ // KYTY_BDA_STORE_LOG_STATS=1: "BdaSettle 10s: ..." console lines while BDA-writing dispatches
+ // settle (none printed: none settled). GPU thread.
+ static void NoteBdaSettleStats(size_t logged, uint32_t dropped) {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_BDA_STORE_LOG_STATS");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	if (!enabled) {
+ 		return;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index f86d3b5..df90f41 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
++#include "common/staticOnce.h"
+ 
+ #include "common/assert.h"
+ #include "common/cpuPlacement.h"
+@@ -438,10 +439,12 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
+ }
+ 
+ bool CommandScheduler::PriorityWakeupsBatched() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_PRIORITY_WAKE_BATCH");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index e207ee4..0e51288 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawPrep.h"
++#include "common/staticOnce.h"
+ 
+ #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
+ 
+@@ -159,7 +160,7 @@ Totals& GetTotals() {
+ }
+ 
+ Mode GetMode() {
+-	static const Mode mode = [] {
++	static constexpr auto mode_init = [] {
+ 		// Parallel by default: checked against the serial path (KYTY_DRAW_PREP_VERIFY) with no
+ 		// mismatch in Astro Bot's Sky Garden, pool, hub and desert (U48-U50). =off reverts.
+ 		const auto* value = EnvValue("KYTY_DRAW_PREP");
+@@ -176,43 +177,51 @@ Mode GetMode() {
+ 			return Mode::Parallel;
+ 		}
+ 		EXIT("KYTY_DRAW_PREP must be off, inline or parallel (got '%s')\n", value);
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const Mode& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+ int VerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = EnvValue("KYTY_DRAW_PREP_VERIFY");
+ 		if (value == nullptr || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+ CertMode GetCertMode() {
+-	static const CertMode mode = [] {
++	static constexpr auto mode_init = [] {
+ 		// Log by default (Run A audit, CP-ARCHITECTURE-20260927.md: DrawPrepLogMissed 0 in every
+ 		// scene); KYTY_DRAW_PREP_CERT=value restores the byte and digest comparisons.
+ 		const auto* value = EnvValue("KYTY_DRAW_PREP_CERT");
+ 		return value != nullptr && std::strcmp(value, "value") == 0 ? CertMode::Value : CertMode::Log;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const CertMode& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+ // KYTY_DRAW_PREP_LOG_AUDIT=1: with value certificates, also evaluate the log check and count
+ // where it would have decided differently (DrawPrepLogWouldReject, DrawPrepLogMissed).
+ static bool LogAuditEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = EnvValue("KYTY_DRAW_PREP_LOG_AUDIT");
+ 		return value != nullptr && std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+ bool CertRangesOnWorker() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		// The preparing thread builds the list by default: it is a pure function of the finished
+ 		// read set (ReadSet::BuildCertificate). =commit builds it in Validate, as before.
+ 		const auto* value = EnvValue("KYTY_DRAW_PREP_CERT_RANGES");
+@@ -223,18 +232,22 @@ bool CertRangesOnWorker() {
+ 			return false;
+ 		}
+ 		EXIT("KYTY_DRAW_PREP_CERT_RANGES must be worker or commit (got '%s')\n", value);
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+ int CertRangesVerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = EnvValue("KYTY_DRAW_PREP_CERT_RANGES_VERIFY");
+ 		if (value == nullptr || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -280,18 +293,22 @@ static std::span<const Coherence::Range> CommitCertificateRanges(
+ }
+ 
+ bool PacketHookEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = EnvValue("KYTY_DRAW_PREP_HISTOGRAM");
+ 		return GetMode() != Mode::Off || (value != nullptr && std::strcmp(value, "0") != 0);
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+ bool RegisterIndirectWindowEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = EnvValue("KYTY_DRAW_PREP_REG_INDIRECT_WINDOW");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -301,10 +318,12 @@ bool PacketHookActive() {
+ 	}
+ 	// Opt-in: classifying every packet costs the command processor about 20-50 ns per packet,
+ 	// which would skew aggregate comparisons. Inline and parallel modes count fence kinds anyway.
+-	static const bool passive = [] {
++	static constexpr auto passive_init = [] {
+ 		const auto* value = EnvValue("KYTY_DRAW_PREP_FENCE_HISTOGRAM");
+ 		return Profiler::AggregateEnabled() && value != nullptr && std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(passive_init())>> passive_once;
++	const bool& passive = passive_once.Get(passive_init);
+ 	return passive && tracy::ProfilerAvailable() && TracyIsConnected;
+ }
+ 
+@@ -541,13 +560,15 @@ void PrepareDispatch(PipelineCache& pipeline_cache, const RegisterSnapshot& regi
+ // them differ legitimately: a difference is counted as a mismatch only if a second pair of runs
+ // differs too, otherwise as a race.
+ static int InPlaceVerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = EnvValue("KYTY_BACKING_INPLACE_VERIFY");
+ 		if (value == nullptr || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -1581,10 +1602,12 @@ Engine::Slot& Engine::ReadyHead() {
+ }
+ 
+ bool Engine::IndirectEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const char* value = std::getenv("KYTY_DRAW_PREP_INDIRECT");
+ 		return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawRun.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawRun.cpp
+index 3b55978..51e42ba 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawRun.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawRun.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
++#include "common/staticOnce.h"
+ 
+ #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
+ 
+@@ -135,10 +136,12 @@ void NoteForeignActivity(const char* what) noexcept {
+ }
+ 
+ bool QuietOpsEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const char* value = std::getenv("KYTY_DRAW_RUN_QUIET_OPS");
+ 		return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -151,10 +154,12 @@ bool QuietSyntheticEnabled() {
+ }
+ 
+ bool IndirectRunsEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const char* value = std::getenv("KYTY_DRAW_RUN_INDIRECT");
+ 		return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -437,10 +442,12 @@ void CountVerifyCheck() noexcept {
+ }
+ 
+ uint32_t MismatchLogLimit() {
+-	static const uint32_t limit = [] {
++	static constexpr auto limit_init = [] {
+ 		const auto* value = std::getenv("KYTY_DRAW_RUN_LOG_LIMIT");
+ 		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 64u;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(limit_init())>> limit_once;
++	const uint32_t& limit = limit_once.Get(limit_init);
+ 	return limit;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/repeatTrace.cpp b/src/graphics/host_gpu/renderer/drawPrep/repeatTrace.cpp
+index 1daab0e..f543332 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/repeatTrace.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/repeatTrace.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/drawPrep/repeatTrace.h"
++#include "common/staticOnce.h"
+ 
+ #include "common/hangTrace.h"
+ #include "graphics/guest_gpu/graphicsRun.h"
+@@ -464,7 +465,7 @@ struct Settings {
+ };
+ 
+ const Settings& GetSettings() {
+-	static const Settings settings = [] {
++	static constexpr auto settings_init = [] {
+ 		Settings s;
+ 		s.enabled        = EnvFlag("KYTY_CP_REPEAT_TRACE", false);
+ 		s.payload        = EnvFlag("KYTY_CP_REPEAT_PAYLOAD", true);
+@@ -476,7 +477,9 @@ const Settings& GetSettings() {
+ 		s.payload_per_vs = EnvU64("KYTY_CP_REPEAT_PAYLOAD_PER_VSHARP", 4096);
+ 		s.payload_limit  = EnvU64("KYTY_CP_REPEAT_PAYLOAD_LIMIT", 16384);
+ 		return s;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(settings_init())>> settings_once;
++	const Settings& settings = settings_once.Get(settings_init);
+ 	return settings;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 3ec93a4..16a7c7d 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
++#include "common/staticOnce.h"
+ 
+ #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
+ 
+@@ -1188,10 +1189,12 @@ void RenderExecutor::ResolveTextureFull(const ShaderRecompiler::IR::ImageResourc
+ }
+ 
+ static bool SamplerMemoEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_SAMPLER_MEMO");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -1223,10 +1226,12 @@ bool WriteMipStatsFields(const ShaderRecompiler::IR::CompiledShaderInfo& program
+ 	// BASE_LEVEL added to recorded levels, a no-counter flag and the LOD threshold below which a
+ 	// sample is counted (the T# MIN_LOD with KYTY_LOD_STATS_COUNT=clamp, every sample otherwise).
+ 	// KYTY_MIP_STATS_BASE_LEVEL=0 reports levels relative to BASE_LEVEL (the U27 behaviour).
+-	static const bool absolute_levels = [] {
++	static constexpr auto absolute_levels_init = [] {
+ 		const char* value = std::getenv("KYTY_MIP_STATS_BASE_LEVEL");
+ 		return !(value != nullptr && value[0] == '0');
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(absolute_levels_init())>> absolute_levels_once;
++	const bool& absolute_levels = absolute_levels_once.Get(absolute_levels_init);
+ 	const auto& layout        = program.bindings;
+ 	const bool  count_clamped = LodStatsCounter::CountClamped();
+ 	bool        active        = false;
+@@ -1449,10 +1454,12 @@ void RenderExecutor::ResetBindings() {
+ // bits 31:16, size in bits 15:0), so the log shows which counters a pass uses.
+ static void NoteGdsProgram(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                            const ShaderRecompiler::IR::ResourceSnapshot&   snapshot) {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_GDS_TRACE");
+ 		return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	if (!enabled) {
+ 		return;
+ 	}
+@@ -1806,10 +1813,12 @@ uint32_t BufferOutOfBoundsCombination(const ShaderBufferResource& descriptor) {
+ //    cut at the first unmapped page.
+ // The draw-prep binding plan abstains from such bindings, so the serial path decides them.
+ bool BufferRangeFixesEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const char* value = std::getenv("KYTY_BUFFER_RANGE_FIXES");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -2115,10 +2124,12 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
+ 		// ASTROHYBRID_PASS_TRACE_MATRIX=1: every bound buffer (first 64 KiB) is scanned for
+ 		// perspective projections (two scales whose ratio is 1.6-1.9, a +-1 in the w row or column,
+ 		// zero w-w); each new hit prints its address and the 48 floats from it.
+-		static const bool scan_matrices = [] {
++		static constexpr auto scan_matrices_init = [] {
+ 			const char* value = std::getenv("ASTROHYBRID_PASS_TRACE_MATRIX");
+ 			return value != nullptr && value[0] == '1';
+-		}();
++		};
++		static constinit Common::StaticOnce<std::remove_cvref_t<decltype(scan_matrices_init())>> scan_matrices_once;
++		const bool& scan_matrices = scan_matrices_once.Get(scan_matrices_init);
+ 		if (scan_matrices) {
+ 			static std::vector<uint64_t> seen;
+ 			for (const auto& source: stage->buffer_sources) {
+@@ -2167,10 +2178,12 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
+ 			}
+ 		}
+ 		// ASTROHYBRID_PASS_TRACE_CB=<hex hash>: that shader's buffers, first 24 dwords each.
+-		static const uint64_t cb_hash = [] {
++		static constexpr auto cb_hash_init = [] {
+ 			const char* value = std::getenv("ASTROHYBRID_PASS_TRACE_CB");
+ 			return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
+-		}();
++		};
++		static constinit Common::StaticOnce<std::remove_cvref_t<decltype(cb_hash_init())>> cb_hash_once;
++		const uint64_t& cb_hash = cb_hash_once.Get(cb_hash_init);
+ 		if (cb_hash != 0 && program.shader_hash == cb_hash) {
+ 			for (const auto& source: stage->buffer_sources) {
+ 				if (source.address == 0 || source.size < 4) {
+@@ -2485,10 +2498,12 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
+ // resolved buffers lost one to a join (BufferCache::UnregisterEpoch moved) resolves them again
+ // before it is recorded. The first 16 occurrences are logged.
+ bool RebindAfterJoinEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_REBIND_AFTER_JOIN");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -3157,7 +3172,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ // draw, 933 sets written per flip) and U52's captures (no reuse hit in any scene) never showed.
+ // verify: the lookup still runs and a hit is reported (it would contradict the argument above).
+ static int SetReuseFreshMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = std::getenv("KYTY_SET_REUSE_FRESH");
+ 		if (value == nullptr || value[0] == '\0') {
+ 			return 1;
+@@ -3168,7 +3183,9 @@ static int SetReuseFreshMode() {
+ 		return std::strcmp(value, "verify") == 0 || std::strcmp(value, "exit") == 0
+ 		           ? (std::strcmp(value, "exit") == 0 ? 3 : 2)
+ 		           : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+index 4b91011..fcad021 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/pipeline/textureBindingMemo.h"
++#include "common/staticOnce.h"
+ 
+ #include "common/astroHybrid.h"
+ #include "common/assert.h"
+@@ -59,10 +60,12 @@ namespace {
+ // and the version are redone exactly as Record() does them, under the same lock. If the lookup
+ // still returns the recorded image, the entry (and its view) stay valid for the new version.
+ bool RevalidateEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_TEXTURE_MEMO_REVALIDATE");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -70,13 +73,15 @@ bool RevalidateEnabled() {
+ // resolution (RenderExecutor::ResolveTexture), and a different image or description is counted
+ // (TextureBindingMemoRevalidateMismatches; exit stops on the first).
+ int RevalidateVerifyMode() {
+-	static const int mode = [] {
++	static constexpr auto mode_init = [] {
+ 		const auto* value = std::getenv("KYTY_TEXTURE_MEMO_REVALIDATE_VERIFY");
+ 		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+ 			return 0;
+ 		}
+ 		return std::strcmp(value, "exit") == 0 ? 2 : 1;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(mode_init())>> mode_once;
++	const int& mode = mode_once.Get(mode_init);
+ 	return mode;
+ }
+ 
+@@ -119,12 +124,14 @@ void TextureBindingMemo::ReportRevalidateMismatch() {
+ // their ~11 textures from scratch every frame. An explicit KYTY_TEXTURE_MEMO_SLOTS still wins.
+ // =0 or unset: the original default (4096).
+ uint32_t TextureBindingMemo::SlotCount() {
+-	static const uint32_t slots = [] {
++	static constexpr auto slots_init = [] {
+ 		const uint32_t fallback = AstroHybrid::Opt2() ? 32768u : 4096u;
+ 		const auto*    value    = std::getenv("KYTY_TEXTURE_MEMO_SLOTS");
+ 		const auto     count = value != nullptr && value[0] != '\0' ? std::strtoul(value, nullptr, 10) : 0ul;
+ 		return count >= 64 && count <= (1ul << 22u) ? static_cast<uint32_t>(count) : fallback;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(slots_init())>> slots_once;
++	const uint32_t& slots = slots_once.Get(slots_init);
+ 	return slots;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 0adaebd..3dbe78d 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/renderContext.h"
++#include "common/staticOnce.h"
+ 
+ #include "common/alignment.h"
+ #include "common/assert.h"
+@@ -396,14 +397,16 @@ void RenderContext::NoteHostBackingWrite(uint64_t vaddr, uint64_t size,
+ // KYTY_HOST_WRITE_TRACKING=0 leaves emulator writes of guest bytes untold to the tracker again
+ // (only NoteHostBackingWrite counts them). Same spellings as the other renderer switches.
+ static bool HostWriteTrackingEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_HOST_WRITE_TRACKING");
+ 		if (value == nullptr || value[0] == '\0') {
+ 			return true;
+ 		}
+ 		return !(std::strcmp(value, "0") == 0 || std::strcmp(value, "false") == 0 ||
+ 		         std::strcmp(value, "off") == 0);
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 3000169..aa28799 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/renderDraw.h"
++#include "common/staticOnce.h"
+ 
+ #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
+ 
+@@ -1179,10 +1180,12 @@ static bool IsMetadataColorMode(uint8_t mode) {
+ // no draw bound the target in between. Astro Bot's water input uses exactly this CMASK route:
+ // dropping the eliminate exposes stale scene texels at normal and top-down camera angles.
+ static bool MetadataColorMaterializeEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_CB_METADATA_MATERIALIZE");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -2349,10 +2352,12 @@ static bool DrawRunProgramEligible(const ShaderRecompiler::IR::CompiledShaderInf
+ // stayed black after a shader-cache invalidation). Only draws whose every target was already a
+ // render target in at least two earlier presented frames may be skipped; the others wait.
+ static bool SkipRecurrentTargetsOnly() {
+-	static const bool on = [] {
++	static constexpr auto on_init = [] {
+ 		const auto* value = std::getenv("KYTY_PIPELINE_SKIP_RECURRENT");
+ 		return value == nullptr || std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(on_init())>> on_once;
++	const bool& on = on_once.Get(on_init);
+ 	return on;
+ }
+ 
+@@ -3586,10 +3591,12 @@ static bool DrawIsBarrierSafe(std::span<PreparedBindings* const> stages,
+ // (FrameEvent.DrawBindingRepeat*: same programs; also the same images and samplers; also the same
+ // buffers; also the same user data and flattened SRT words).
+ static bool BindingRepeatStatsEnabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_DRAW_BINDING_REPEAT_STATS");
+ 		return Profiler::AggregateEnabled() && value != nullptr && std::strcmp(value, "0") != 0;
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ 
+@@ -4623,10 +4630,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	}
+ 	draw_cmd_scope.Stop();
+ 	CommitStats::StepMark(CommitStats::Step::DrawCmd);
+-	static const bool occlusion_draw_rows = [] {
++	static constexpr auto occlusion_draw_rows_init = [] {
+ 		const char* value = std::getenv("KYTY_HANG_TRACE_OCCLUSION_DRAWS");
+ 		return value != nullptr && value[0] == '1';
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(occlusion_draw_rows_init())>> occlusion_draw_rows_once;
++	const bool& occlusion_draw_rows = occlusion_draw_rows_once.Get(occlusion_draw_rows_init);
+ 	const bool occlusion_debug_log = m_context.GetOcclusionCounter().DebugLogActive();
+ 	if ((occlusion_draw_rows && HangTrace::Enabled() && m_context.GetOcclusionCounter().Active()) ||
+ 	    occlusion_debug_log) {
+@@ -5173,10 +5182,12 @@ void RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
+ namespace IndirectStats {
+ enum class Part : uint8_t { Prepare, Execute, Count };
+ static bool Enabled() {
+-	static const bool enabled = [] {
++	static constexpr auto enabled_init = [] {
+ 		const auto* value = std::getenv("KYTY_CP_OP_STATS");
+ 		return value != nullptr && value[0] == '1';
+-	}();
++	};
++	static constinit Common::StaticOnce<std::remove_cvref_t<decltype(enabled_init())>> enabled_once;
++	const bool& enabled = enabled_once.Get(enabled_init);
+ 	return enabled;
+ }
+ static uint64_t NowNs() {
+diff --git a/tests/LiveSwitchTests.cpp b/tests/LiveSwitchTests.cpp
+index 0728ec8..fe6c12a 100644
+--- a/tests/LiveSwitchTests.cpp
++++ b/tests/LiveSwitchTests.cpp
+@@ -9,8 +9,10 @@
+ //    Run-AstroAB.ps1 does it (write a temporary file, then rename over the live one).
+ 
+ #include "common/liveSwitch.h"
++#include "common/staticOnce.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cinttypes>
+ #include <cstdint>
+@@ -334,6 +336,54 @@ void TestThread() {
+ 	std::printf("thread: ok\n");
+ }
+ 
++// 5. Common::StaticOnce (common/staticOnce.h): the initializer runs exactly once with 8 threads
++//    racing the first call, every caller sees its value, a non-trivial type works, and
++//    KYTY_STATIC_ONCE_FAST changes nothing but the cost.
++std::atomic<int> g_once_runs {0};
++
++int OnceValue() {
++	static constexpr auto value_init = [] {
++		g_once_runs.fetch_add(1);
++		std::this_thread::sleep_for(std::chrono::milliseconds(20));
++		return 42;
++	};
++	static constinit Common::StaticOnce<int> value_once;
++	return value_once.Get(value_init);
++}
++
++const std::string& OnceText() {
++	static constinit Common::StaticOnce<std::string> text_once;
++	return text_once.Get([] { return std::string(64, 'x'); });
++}
++
++void TestStaticOnce() {
++	std::vector<std::thread> threads;
++	std::atomic<int>         wrong {0};
++	for (int i = 0; i < 8; i++) {
++		threads.emplace_back([&] {
++			for (int k = 0; k < 1000; k++) {
++				if (OnceValue() != 42 || OnceText().size() != 64) {
++					wrong.fetch_add(1);
++				}
++			}
++		});
++	}
++	for (auto& t: threads) {
++		t.join();
++	}
++	Check(g_once_runs.load() == 1, "StaticOnce initializer ran once");
++	Check(wrong.load() == 0, "StaticOnce value seen by every thread");
++	Check(Common::StaticOnceFast(), "KYTY_STATIC_ONCE_FAST is on by default");
++	Live::Testing::StageText("KYTY_STATIC_ONCE_FAST=0\n");
++	Live::OnCpFlip();
++	Check(!Common::StaticOnceFast(), "KYTY_STATIC_ONCE_FAST=0 applied");
++	Check(OnceValue() == 42 && g_once_runs.load() == 1, "StaticOnce guarded path keeps the value");
++	Live::Testing::StageText("KYTY_STATIC_ONCE_FAST=\n");
++	Live::OnCpFlip();
++	Check(Common::StaticOnceFast(), "KYTY_STATIC_ONCE_FAST unset again");
++	std::printf("static_once: ok\n");
++}
++
+ } // namespace
+ 
+ int main() {
+@@ -342,6 +392,7 @@ int main() {
+ 	TestRegistration();
+ 	TestSpin();
+ 	TestThread();
++	TestStaticOnce();
+ 	std::printf("LiveSwitchTests: all passed\n");
+ 	return 0;
+ }
+-- 
+2.56.1.windows.2
+
