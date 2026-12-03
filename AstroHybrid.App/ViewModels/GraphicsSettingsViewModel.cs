@@ -63,6 +63,7 @@ namespace AstroHybrid.App.ViewModels
                         _mainViewModel.Settings.Ultrawide = wantsUltrawide;
                         OnPropertyChanged(nameof(Ultrawide));
                     }
+                    RefreshWindowSizeChoices();
                     OnPropertyChanged();
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
@@ -162,9 +163,46 @@ namespace AstroHybrid.App.ViewModels
                 {
                     _mainViewModel.Settings.Fullscreen = value;
                     OnPropertyChanged();
+                    OnPropertyChanged(nameof(IsWindowSizeEnabled));
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
             }
+        }
+
+        // Window size: the windowed size only. The choices follow the shape of the Resolution; the saved choice stays
+        // while Start in fullscreen disables the row.
+        public string[] WindowSizeLabels
+        {
+            get
+            {
+                _mainViewModel.Settings.ResolutionSize(out int width, out int height);
+                return WindowSizeOptions.Labels(width, height);
+            }
+        }
+
+        public int WindowSizeIndex
+        {
+            get => WindowSizeOptions.Normalize(_mainViewModel.Settings.WindowSize);
+            set
+            {
+                if (value < 0 || value >= WindowSizeOptions.Count) return;
+                if (_mainViewModel.Settings.WindowSize != value)
+                {
+                    _mainViewModel.Settings.WindowSize = value;
+                    OnPropertyChanged();
+                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+        }
+
+        public bool IsWindowSizeEnabled => !Fullscreen;
+
+        public string WindowSizeNote => WindowSizeOptions.Description;
+
+        private void RefreshWindowSizeChoices()
+        {
+            OnPropertyChanged(nameof(WindowSizeLabels));
+            OnPropertyChanged(nameof(WindowSizeIndex));
         }
 
         // Ultrawide render-space patch (issue #29/#33/#58).
@@ -187,12 +225,13 @@ namespace AstroHybrid.App.ViewModels
                     _mainViewModel.ResolveAutoGraphics();
                     OnPropertyChanged();
                     OnPropertyChanged(nameof(ResolutionIndex));
+                    RefreshWindowSizeChoices();
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
             }
         }
 
-        public string UltrawideNote => "Uses the matching 21:9 or 32:9 game patch and window dimensions (2560x1080 / 3440x1440 / 5120x2160 / 3840x1080 / 5120x1440) when enabled; 16:9 remains unchanged.";
+        public string UltrawideNote => "Uses the matching 21:9 or 32:9 game patch and render resolution (2560x1080 / 3440x1440 / 5120x2160 / 3840x1080 / 5120x1440) when enabled; 16:9 remains unchanged. The window size is set separately under Window size.";
 
         public bool Fixed1080p
         {

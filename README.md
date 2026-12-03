@@ -66,8 +66,8 @@ Command line: `AstroHybrid.exe --setup "<dump folder, .zar, .pkg or image>"` run
 - **Pre-Launch Shader Prep & Stability:** Smooth shader preparation before gameplay, VSync default, and stability guards.
 - **Windows & Native Linux Support:** Full Windows launcher (`AstroHybrid.exe`) with built-in auto-updater and **RecompLauncher** integration, plus native Linux support.
 - **Ultrawide Display Support:** Native 21:9 and 32:9 ultrawide render-space support.
-- **Standalone ZArchive, PS5 Package & Mods Support:** Supports standard dump folders, `app0.zar` within them, and standalone `.zar` files with quick required-entry validation, plus a dedicated `mods` folder.
-- **PS5 fake packages and images (`.pkg`, `.ffpfsc`, `.ffpfs`, `.ffpkg`, `.exfat`; Windows):** The game streams its files straight from the file. Only the startup files are extracted, and the file is never unpacked or copied ([Docs/PKG.md](Docs/PKG.md)).
+- **Window Size:** Graphics > Advanced > Window size sets the windowed size apart from Resolution (Automatic fits the screen, or 360p to 2160p at the shape of the Resolution). The picture keeps its aspect ratio with bars, the window is fitted to the desktop's usable area, and `F11` restores the windowed size and position. Runtime variables: `KYTY_GPU_WINDOW_WIDTH` / `KYTY_GPU_WINDOW_HEIGHT` (0 or unset: Automatic).
+- **Standalone ZArchive & Mods Support:** Supports standard dump folders, `app0.zar` within them, and standalone `.zar` files with quick required-entry validation, plus a dedicated `mods` folder.
 - **Built-in Performance Overlay:** Shows both on-screen FPS and native game FPS (`F2`), plus `F11` / `Alt+Enter` fullscreen toggle.
 - **Optional Gameplay Cheats:** Invincibility, Infinite Glide, Jump Height, Movement Speed and Coin Multiplier, configured on the launcher's **Cheats** tab and changed in game with **F10**. All Off by default; see [Docs/CHEATS.md](Docs/CHEATS.md).
 - **Laptop / Hybrid GPU Support:** Automatically detects discrete GPUs on Optimus / dual-GPU laptops and lets you pick your Vulkan adapter in Graphics settings.

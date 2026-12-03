@@ -22,15 +22,7 @@
 
   <ItemGroup>
     <AvaloniaResource Include="Assets/**" />
-    <Compile Include="..\AstroHybrid.App\Models\CheatCatalog.cs" Link="Models\CheatCatalog.cs" />
-  </ItemGroup>
-
-  <!-- Shared controller-prompt patcher and its generated BC7 block data. -->
-  <ItemGroup>
-    <Compile Include="..\AstroHybrid.App\Services\ControllerPrompts.cs" Link="Services\ControllerPrompts.cs" />
-    <EmbeddedResource Include="..\AstroHybrid.App\Resources\controller-prompts.bin" Link="Resources\controller-prompts.bin">
-      <LogicalName>AstroHybrid.App.Resources.controller-prompts.bin</LogicalName>
-    </EmbeddedResource>
+    <Compile Include="..\AstroHybrid.App\Models\WindowSizeOptions.cs" Link="Services\WindowSizeOptions.cs" />
   </ItemGroup>
 
   <!-- The Home badge shows the build commit. The shipped folder is not a git

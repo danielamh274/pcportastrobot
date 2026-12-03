@@ -8,6 +8,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AstroHybrid.App.Avalonia.Services;
+using AstroHybrid.App.Models;
 
 namespace AstroHybrid.App.Avalonia.Views;
 
@@ -149,6 +150,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
         OverlayBox.SelectedIndex = overlayIndex >= 0 ? overlayIndex : 0;
 
         FullscreenBox.IsChecked = _settings.Fullscreen;
+        RefreshWindowSize();
         UltrawideBox.IsChecked = _settings.Ultrawide && ultrawideAvailable;
         VsyncBox.IsChecked = _settings.VSync;
         LowLatencyBox.IsChecked = _settings.LowLatency;
@@ -225,6 +227,18 @@ public partial class GraphicsView : UserControl, IPageRefresh
         await Dispatcher.UIThread.InvokeAsync(() => ApplyLowLatencySupport(supported));
     }
 
+    // The choices follow the shape of the Resolution; the saved choice stays while Start in fullscreen disables the row.
+    private void RefreshWindowSize()
+    {
+        var wasLoading = _loading;
+        _loading = true;
+        WindowSizeBox.ItemsSource = WindowSizeOptions.Labels(_settings.Width, _settings.Height);
+        WindowSizeBox.SelectedIndex = WindowSizeOptions.Normalize(_settings.WindowSize);
+        WindowSizeBox.IsEnabled = !_settings.Fullscreen;
+        WindowSizeNote.Text = WindowSizeOptions.Description;
+        _loading = wasLoading;
+    }
+
     private void OnCommitted(object? sender, SelectionChangedEventArgs e) => Commit();
 
     private void OnCheckCommitted(object? sender, RoutedEventArgs e) => Commit();
@@ -244,6 +258,10 @@ public partial class GraphicsView : UserControl, IPageRefresh
         _settings.Height = resolution.Height;
         _settings.FpsLimit = FpsBox.SelectedIndex >= 0 ? FpsValues[FpsBox.SelectedIndex] : 60;
         _settings.Fullscreen = FullscreenBox.IsChecked == true;
+        if (WindowSizeBox.SelectedIndex >= 0)
+        {
+            _settings.WindowSize = WindowSizeOptions.Normalize(WindowSizeBox.SelectedIndex);
+        }
         _settings.Ultrawide = UltrawideBox.IsChecked == true && UltrawideBox.IsEnabled;
         _settings.GpuIndex = GpuBox.SelectedIndex > 0 ? GpuBox.SelectedIndex - 1 : -1;
         _settings.VSync = VsyncBox.IsChecked == true;
@@ -262,6 +280,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
             ? "ON: the base build. Kyty's software ray tracing runs the game's tiled lighting and GI passes (KYTY_RT_SOFTWARE)."
             : "OFF: AstroBot-NonRT, the faster lighting build. Switch to ON to play the original ray-traced lighting.";
 
+        RefreshWindowSize();
         _backend.SaveSettings(_settings);
         _backend.SetStatus("Settings saved");
     }

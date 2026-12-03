@@ -19,20 +19,26 @@
             <CheckBox Grid.Row="1" Grid.Column="1" x:Name="FullscreenBox"
                       Content="Start in fullscreen" IsCheckedChanged="OnCheckCommitted" />
 
-            <CheckBox Grid.Row="2" Grid.Column="1" x:Name="UltrawideBox"
-                      Content="Ultrawide 21:9 rendering" IsCheckedChanged="OnCheckCommitted" />
-            <TextBlock Grid.Row="3" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" />
-
-            <TextBlock Grid.Row="4" Grid.Column="0" Text="Graphics card" Classes="body"
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="Window size" Classes="body"
                        VerticalAlignment="Center" />
-            <ComboBox Grid.Row="4" Grid.Column="1" x:Name="GpuBox" Width="400"
+            <ComboBox Grid.Row="2" Grid.Column="1" x:Name="WindowSizeBox" Width="300"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
-            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="GpuNote" Classes="muted" />
+            <TextBlock Grid.Row="3" Grid.Column="1" x:Name="WindowSizeNote" Classes="muted" TextWrapping="Wrap" />
 
-            <CheckBox Grid.Row="6" Grid.Column="1" x:Name="VsyncBox"
+            <CheckBox Grid.Row="4" Grid.Column="1" x:Name="UltrawideBox"
+                      Content="Ultrawide 21:9 rendering" IsCheckedChanged="OnCheckCommitted" />
+            <TextBlock Grid.Row="5" Grid.Column="1" x:Name="UltrawideNote" Classes="muted" />
+
+            <TextBlock Grid.Row="6" Grid.Column="0" Text="Graphics card" Classes="body"
+                       VerticalAlignment="Center" />
+            <ComboBox Grid.Row="6" Grid.Column="1" x:Name="GpuBox" Width="400"
+                      HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
+            <TextBlock Grid.Row="7" Grid.Column="1" x:Name="GpuNote" Classes="muted" />
+
+            <CheckBox Grid.Row="8" Grid.Column="1" x:Name="VsyncBox"
                       Content="VSync (no tearing; may add a little input delay)"
                       IsCheckedChanged="OnCheckCommitted" />
-            <TextBlock Grid.Row="7" Grid.Column="1" Classes="muted"
+            <TextBlock Grid.Row="9" Grid.Column="1" Classes="muted"
                        Text="Vulkan FIFO presentation when on; immediate presentation when off." />
           </Grid>
         </StackPanel>

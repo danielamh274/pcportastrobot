@@ -24,6 +24,11 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("fullscreen")]
         public bool Fullscreen { get; set; } = true;
 
+        // Windowed-mode size (WindowSizeOptions): 0 is Automatic. Independent of Size, which stays the render
+        // resolution; a file without it reads as Automatic.
+        [JsonPropertyName("windowSize")]
+        public int WindowSize { get; set; } = WindowSizeOptions.Automatic;
+
         // Use the game's ultrawide render-space patch when the display is 21:9 or 32:9.
         [JsonPropertyName("ultrawide")]
         public bool Ultrawide { get; set; } = false;
@@ -286,6 +291,26 @@ namespace AstroHybrid.App.Models
         [JsonIgnore]
         public bool IsSuperUltrawideSize => GetAspectRatio(Size) == 32;
 
+        // The render resolution the game is given: the preset, or the ultrawide size when Ultrawide widens a 16:9 one.
+        public void ResolutionSize(out int width, out int height)
+        {
+            var preset = ResolutionPresets[Size >= 0 && Size < ResolutionPresets.Length ? Size : DefaultResolutionIndex];
+            width = preset.Width;
+            height = preset.Height;
+            if (Ultrawide && !IsUltrawideSize)
+            {
+                width = Size == 9 ? 5120 : Size == 3 ? 3440 : 2560;
+                height = Size == 9 ? 2160 : Size == 3 ? 1440 : 1080;
+            }
+        }
+
+        // The Window size the runtime receives (0 x 0 is Automatic); it never changes the resolution above.
+        public void WindowSizeRequest(out int width, out int height)
+        {
+            ResolutionSize(out int resolutionWidth, out int resolutionHeight);
+            WindowSizeOptions.RuntimeSize(WindowSize, resolutionWidth, resolutionHeight, out width, out height);
+        }
+
         internal void NormalizeResolution()
         {
             if (Size < 0 || Size >= ResolutionPresets.Length) Size = DefaultResolutionIndex;
@@ -300,6 +325,7 @@ namespace AstroHybrid.App.Models
             if (Fps < 0 || Fps > 6) Fps = 0;
             if (Speed < 0 || Speed > 5) Speed = 0;
             NormalizeResolution();
+            WindowSize = WindowSizeOptions.Normalize(WindowSize);
             if (Overlay < 0 || Overlay > 3) Overlay = 0;
             if (Upscale < 0 || Upscale > 3) Upscale = 0;   // 0 game's own, 1 NVIDIA DLSS, 2 AMD FSR, 3 Intel XeSS
             if (FrameGenMode < 0 || FrameGenMode > 4) FrameGenMode = 0;

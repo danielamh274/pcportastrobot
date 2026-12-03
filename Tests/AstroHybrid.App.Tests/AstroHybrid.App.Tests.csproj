@@ -55,6 +55,7 @@
     <Compile Include="KeyboardPromptsTests.cs" />
     <Compile Include="AsyncStagingTests.cs" />
     <Compile Include="UpscalerRecommendationTests.cs" />
+    <Compile Include="WindowSizeTests.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\AstroHybrid.App\AstroHybrid.App.csproj">

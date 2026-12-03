@@ -483,6 +483,7 @@ namespace AstroHybrid.App.ViewModels
             Settings.Size = best.Size;
             Settings.Ultrawide = best.Ultrawide;
             Settings.Fullscreen = defaults.Fullscreen;
+            Settings.WindowSize = defaults.WindowSize;
             Settings.VSync = defaults.VSync;
             Settings.Overlay = defaults.Overlay;
             Settings.DlssQuality = defaults.DlssQuality;

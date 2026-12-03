@@ -26,6 +26,9 @@ def emit(stream, prefix):
 if sys.argv[1] == "run":
     i = sys.argv.index("ASTROHYBRID_DS_SPEAKER_VOLUME")
     assert sys.argv[i+1] == "35"
+    assert sys.argv[sys.argv.index("KYTY_GPU_WIDTH")+1] == "1920"
+    assert sys.argv[sys.argv.index("KYTY_GPU_WINDOW_WIDTH")+1] == "1280"
+    assert sys.argv[sys.argv.index("KYTY_GPU_WINDOW_HEIGHT")+1] == "720"
     print("final stdout", flush=True)
     print("final stderr", file=sys.stderr, flush=True)
     sys.exit(17)
@@ -46,7 +49,7 @@ b.join()
         states.Enqueue(running);
         if (!running) exited.TrySetResult(true);
     };
-    backend.StartGame(new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35 });
+    backend.StartGame(new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, WindowSize = 3 });
     await exited.Task.WaitAsync(TimeSpan.FromSeconds(10));
     if (backend.GameRunning || backend.StatusMessage != "Game exited (code 17)")
         throw new Exception("Incorrect game exit state: " + backend.StatusMessage);

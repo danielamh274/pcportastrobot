@@ -11,7 +11,7 @@
 # The game itself needs no winetricks; the WPF launcher needs `winetricks dotnet48 corefonts`.
 # Environment variables set before running this script reach the game (Wine passes them through),
 # so e.g. `KYTY_GPU_WIDTH=2560 KYTY_GPU_HEIGHT=1440 ./Run-AstroHybrid-Linux.sh` or wrapping the script in
-# gamescope/MangoHud works as usual.
+# gamescope/MangoHud works as usual. KYTY_GPU_WINDOW_WIDTH/HEIGHT set the windowed size apart from that output.
 #   WINEPREFIX              Wine prefix (default: ~/.wine)
 #   WINE                    wine binary (default: wine)
 #   ASTROHYBRID_DS_BT_FIX=0 skip the Bluetooth DualSense registry fix (#59)

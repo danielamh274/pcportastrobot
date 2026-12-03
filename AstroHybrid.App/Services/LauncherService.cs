@@ -326,6 +326,25 @@ namespace AstroHybrid.App.Services
             return await tcs.Task;
         }
 
+        // Output resolution, Window size and Fullscreen. The window variables are always written, so a value
+        // inherited from the environment never overrides the launcher's choice.
+        internal static void AddDisplayEnvironment(Dictionary<string, string> env, AppSettings settings)
+        {
+            // Indices 0..3,9 = 16:9 (9 = 4K), indices 4,5,8 = 21:9, indices 6,7 = 32:9 (#58, #98)
+            if (settings.Size >= 0 && settings.Size < AppSettings.ResolutionPresets.Length)
+            {
+                settings.ResolutionSize(out int width, out int height);
+                env["KYTY_GPU_WIDTH"] = width.ToString();
+                env["KYTY_GPU_HEIGHT"] = height.ToString();
+            }
+
+            settings.WindowSizeRequest(out int windowWidth, out int windowHeight);
+            env[WindowSizeOptions.WidthVariable] = windowWidth.ToString();
+            env[WindowSizeOptions.HeightVariable] = windowHeight.ToString();
+
+            env["KYTY_GPU_FULLSCREEN"] = settings.Fullscreen ? "1" : "0";
+        }
+
         private Dictionary<string, string> BuildEnvironmentVariables(AppSettings settings, string? selectedGpuName, string? selectedGpuVendor)
         {
             ApplyControllerPrompts(settings);
@@ -403,24 +422,7 @@ namespace AstroHybrid.App.Services
                 env["ASTROHYBRID_FPS_LIMIT"] = fpsValues[settings.Fps];
             }
 
-            // Window size
-            // Indices 0..3,9 = 16:9 (9 = 4K), indices 4,5,8 = 21:9, indices 6,7 = 32:9 (#58, #98)
-            if (settings.Size >= 0 && settings.Size < AppSettings.ResolutionPresets.Length)
-            {
-                var preset = AppSettings.ResolutionPresets[settings.Size];
-                int width = preset.Width;
-                int height = preset.Height;
-                if (settings.Ultrawide && !settings.IsUltrawideSize)
-                {
-                    width = settings.Size == 9 ? 5120 : settings.Size == 3 ? 3440 : 2560;
-                    height = settings.Size == 9 ? 2160 : settings.Size == 3 ? 1440 : 1080;
-                }
-                env["KYTY_GPU_WIDTH"] = width.ToString();
-                env["KYTY_GPU_HEIGHT"] = height.ToString();
-            }
-
-            // Fullscreen
-            env["KYTY_GPU_FULLSCREEN"] = settings.Fullscreen ? "1" : "0";
+            AddDisplayEnvironment(env, settings);
 
             // Game speed
             // Real-time game speed when enabled and supported by this game version.

@@ -41,7 +41,7 @@
     {
       "id": "resolution",
       "label": "Resolution",
-      "help": "The window and output size. 8 GB graphics cards are best at 2560 x 1440 or lower.",
+      "help": "The output size; the window follows it unless Window size is set. 8 GB graphics cards are best at 2560 x 1440 or lower.",
       "group": "Graphics",
       "choices": [
         { "label": "1280 x 720", "set": { "size": "0", "ultrawide": "false" } },

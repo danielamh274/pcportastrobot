@@ -6,5 +6,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../AstroHybrid.App.Avalonia/Services/Backend.cs" Link="Backend.cs" />
+    <Compile Include="../../AstroHybrid.App/Models/WindowSizeOptions.cs" Link="WindowSizeOptions.cs" />
   </ItemGroup>
 </Project>
