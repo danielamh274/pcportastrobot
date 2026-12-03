@@ -77,6 +77,17 @@ The first 30 seconds of the uncapped opening ship averaged 20.7 FPS on the contr
 
 Both capped on-foot replays held at least 59.9 FPS in every ten-second window. The fly-in and the opening ship still fall below 60 native FPS in sustained windows. One patched capped ship replay included a 717 ms frame in its first second. A separately instrumented fly-in identified roughly 2,900–3,100 draws per frame in the main five-color pass, with buffer rebinding and descriptor work on the renderer CPU. The slow opening starfield still issues frequent missing-file probes under Wine. Detailed profiles ran outside the comparisons above.
 
+### Opening-ship follow-up with AnyPS5 0042
+
+On Wine, `sceKernelStat`, `sceKernelCheckReachability` and ordinary read-only `sceKernelOpen` can now reuse a missing-file result from the same call's path lookup. Each subsequent call checks the filesystem again. Archive entries and DOS devices retain their own lookup behavior. Both arms used the same rebuilt libc and libkernel with the same patched Kyty renderer. The only switch between the fresh boots was `APS5_WINE_REUSE_MISSING_LEAF=0` or `1`.
+
+| Opening ship, first minute | Boots | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | 1% low FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reuse off | 1 | 53.3 | 21.2 | 66.7 | 14.0 |
+| Reuse on | 1 | 56.1 | 37.5 | 50.0 | 19.8 |
+
+The rebuilt libraries retain all 2,282 original libc export ordinals and all 1,944 libkernel ordinals. The optional libc bridge occupies the new ordinal 2,283. A Wine fixture verified missing-file reads, metadata and reachability followed by successful access immediately after creating the file from the host. The extended case test also passed with the updated kernel and the older libc. Two broader Wine tests failed on the baseline and all three candidate configurations during random-device/directory tests and a renamed directory handle check, respectively.
+
 ### Additional level openings at the 60 FPS cap
 
 These runs used the patched renderer and libc from the combined comparison above. Each run booted from the same private save, applied timed controller input after landing, and captured the endpoint. We also captured the starting position on both beach and canyon routes and the second Final Encore boot. The local near-60 target calls for a mean of at least 58 FPS and at least 57 FPS in every complete ten-second window. The frame interval statistics expose shorter hitches.
