@@ -542,8 +542,10 @@ namespace AstroHybrid.App.Services
             // upscaling while XeSS builds its shaders and whenever it cannot start.
             if (settings.Upscale == 3)
             {
-                env["ASTROHYBRID_XESS"] = "1";
-                env["ASTROHYBRID_XESS_PATH"] = XessFolder(_rootDirectory);
+                var xessFolder = XessFolder(_rootDirectory);
+                env["ASTROHYBRID_XESS"] = xessFolder != null ? "1" : "0";
+                if (xessFolder != null)
+                    env["ASTROHYBRID_XESS_PATH"] = xessFolder;
             }
             if (settings.Upscale == 1)
             {
@@ -737,12 +739,12 @@ namespace AstroHybrid.App.Services
 
         // Where libxess.dll is: next to the game (Build\RunHybrid, where the release puts it), else the
         // install folder next to AstroHybrid.exe (where a player drops the XeSS SDK's DLL by hand).
-        public static string XessFolder(string rootDirectory)
+        public static string? XessFolder(string rootDirectory)
         {
             var runHybrid = Path.Combine(rootDirectory, "Build", "RunHybrid");
             if (File.Exists(Path.Combine(runHybrid, "libxess.dll"))) return runHybrid;
             if (File.Exists(Path.Combine(rootDirectory, "libxess.dll"))) return rootDirectory;
-            return runHybrid;
+            return null;
         }
 
         // The renderer selects a card by name (ANYPS5_GPU, a case-insensitive substring of the Vulkan

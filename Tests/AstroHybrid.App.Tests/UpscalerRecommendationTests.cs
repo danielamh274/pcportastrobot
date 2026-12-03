@@ -17,7 +17,7 @@ namespace AstroHybrid.App.Tests
             var gpu = Nvidia("NVIDIA GeForce RTX 2080 SUPER", @"PCI\VEN_10DE&DEV_1E81&SUBSYS_00000000\0");
             var pc = new HardwareInfo { Gpus = { gpu } };
 
-            Assert.Equal(expected, HardwareDetector.RecommendUpscaler(pc, size));
+            Assert.Equal(expected, HardwareDetector.RecommendUpscaler(pc, size, xessInstalled: true));
             Assert.True(pc.SupportsDlss);
             Assert.True(pc.SupportsReflex);
         }
@@ -32,7 +32,7 @@ namespace AstroHybrid.App.Tests
         {
             var pc = new HardwareInfo { Gpus = { Nvidia(name, pnpDeviceId) } };
 
-            Assert.Equal(expected, HardwareDetector.RecommendUpscaler(pc, 2));
+            Assert.Equal(expected, HardwareDetector.RecommendUpscaler(pc, 2, xessInstalled: true));
         }
 
         [Fact]
@@ -42,11 +42,11 @@ namespace AstroHybrid.App.Tests
             var arc = new GpuAdapter { Vendor = "Intel", SupportsXess = true, IsDiscrete = true };
             var pc = new HardwareInfo { Gpus = { arc, rtx } };
 
-            Assert.Equal(0, HardwareDetector.RecommendUpscaler(pc, 2));
+            Assert.Equal(0, HardwareDetector.RecommendUpscaler(pc, 2, xessInstalled: true));
 
             pc.SelectGpu(0);
 
-            Assert.Equal(3, HardwareDetector.RecommendUpscaler(pc, 2));
+            Assert.Equal(3, HardwareDetector.RecommendUpscaler(pc, 2, xessInstalled: true));
         }
 
         private static GpuAdapter Nvidia(string name, string pnpDeviceId) => new GpuAdapter

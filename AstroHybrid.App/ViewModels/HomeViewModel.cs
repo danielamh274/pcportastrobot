@@ -64,7 +64,13 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
-        public string ProfileUpscale => _mainViewModel.Settings.Upscale == 1 ? "DLSS" : _mainViewModel.Settings.Upscale == 2 ? "AMD FSR" : _mainViewModel.Settings.Upscale == 3 ? "Intel XeSS" : "Native Scale";
+        public string ProfileUpscale => _mainViewModel.EffectiveUpscale switch
+        {
+            1 => "DLSS",
+            2 => "AMD FSR",
+            3 => "Intel XeSS",
+            _ => "Native Scale",
+        };
 
         public string ProfileFrameGen
         {
@@ -119,11 +125,12 @@ namespace AstroHybrid.App.ViewModels
 
             parts.Add(_mainViewModel.Settings.Lighting == 1 ? "RTX ON" : "RTX OFF (Non-RT)");
 
-            if (_mainViewModel.Settings.Upscale == 1)
+            var upscale = _mainViewModel.EffectiveUpscale;
+            if (upscale == 1)
                 parts.Add("DLSS");
-            else if (_mainViewModel.Settings.Upscale == 2)
+            else if (upscale == 2)
                 parts.Add("AMD FSR");
-            else if (_mainViewModel.Settings.Upscale == 3)
+            else if (upscale == 3)
                 parts.Add("Intel XeSS");
 
             if (_mainViewModel.Settings.FrameGenMode != 0)

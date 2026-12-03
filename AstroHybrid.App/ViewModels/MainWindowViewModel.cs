@@ -53,6 +53,8 @@ namespace AstroHybrid.App.ViewModels
 
         // The game folder (the one with Run-AstroHybrid.bat).
         public string RootDirectory => _rootDirectory;
+        internal bool XessRuntimeInstalled => LauncherService.XessFolder(_rootDirectory) != null;
+        internal int EffectiveUpscale => Settings.Upscale == 3 && !XessRuntimeInstalled ? 0 : Settings.Upscale;
 
         public MainWindowViewModel(string rootDirectory)
         {
@@ -461,7 +463,8 @@ namespace AstroHybrid.App.ViewModels
         {
             if (HardwareInfo == null) return;
             var best = PickBestSettings(HardwareInfo);
-            if (Settings.UpscaleAuto) Settings.Upscale = HardwareDetector.RecommendUpscaler(HardwareInfo, Settings.Size);
+            if (Settings.UpscaleAuto)
+                Settings.Upscale = HardwareDetector.RecommendUpscaler(HardwareInfo, Settings.Size, XessRuntimeInstalled);
             if (Settings.FrameGenAuto)
             {
                 bool wasOff = Settings.FrameGenMode == 0;
@@ -765,7 +768,7 @@ namespace AstroHybrid.App.ViewModels
                 if (best.Size == 8) best.Size = 5;   // 5120x2160 -> 3440x1440
             }
 
-            best.Upscale = HardwareDetector.RecommendUpscaler(pc, best.Size);
+            best.Upscale = HardwareDetector.RecommendUpscaler(pc, best.Size, XessRuntimeInstalled);
             best.LowLatency = pc.RtxSeries >= 20;
 
             if (pc.RtxSeries >= 40)

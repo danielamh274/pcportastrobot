@@ -204,11 +204,20 @@ public sealed class Backend
     }
 
     /// <summary>True when Tools/fsr4/build.sh staged the FidelityFX provider.</summary>
-    public bool Fsr4ProviderReady => Directory.Exists(Path.Combine(HybridDirectory, "fsr4"));
+    public bool Fsr4ProviderReady =>
+        File.Exists(Path.Combine(HybridDirectory, "fsr4", "libamd_fidelityfx_loader_vk.so")) &&
+        File.Exists(Path.Combine(HybridDirectory, "fsr4", "libamd_fidelityfx_upscaler_vk.so"));
 
     /// <summary>True when the FSR 3.1 provider has been staged.</summary>
     public bool Fsr3ProviderReady => File.Exists(
         Path.Combine(HybridDirectory, "fsr3", "libamd_fidelityfx_fsr3_vk.so"));
+
+    internal string? InstalledFsr(string? requested) => requested switch
+    {
+        "fsr3" when Fsr3ProviderReady => "fsr3",
+        "fsr4" when Fsr4ProviderReady => "fsr4",
+        _ => null,
+    };
 
     // Keep ownership until output has drained and exit cleanup has completed.
     public bool GameRunning => _game is not null;
@@ -310,10 +319,7 @@ public sealed class Backend
                 arguments.Add(settings.GameSpeedPercent.ToString());
             }
         }
-        var fsr = settings.Fsr;
-        if (fsr == "fsr3" && !Fsr3ProviderReady) fsr = "";
-        if (fsr == "fsr4" && !Fsr4ProviderReady) fsr = "";
-        if (fsr.Length != 0)
+        if (InstalledFsr(settings.Fsr) is { } fsr)
         {
             arguments.Add("--env");
             arguments.Add("ASTROHYBRID_FSR");

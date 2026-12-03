@@ -52,6 +52,7 @@
     <Compile Include="GameSetupPatchTests.cs" />
     <Compile Include="ShaderPrepTests.cs" />
     <Compile Include="HardwareDetectorTests.cs" />
+    <Compile Include="XessRuntimeTests.cs" />
     <Compile Include="ControllerDetectorTests.cs" />
     <Compile Include="KeyboardPromptsTests.cs" />
     <Compile Include="AsyncStagingTests.cs" />

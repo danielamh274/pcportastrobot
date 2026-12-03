@@ -112,7 +112,10 @@ namespace AstroHybrid.App.ViewModels
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(GpuNote));
                 OnPropertyChanged(nameof(HardwareNote));
+                OnPropertyChanged(nameof(UpscaleLabels));
                 OnPropertyChanged(nameof(UpscaleIndex));
+                OnPropertyChanged(nameof(ShowXessNote));
+                OnPropertyChanged(nameof(XessNote));
                 OnPropertyChanged(nameof(FrameGenIndex));
                 OnPropertyChanged(nameof(SupportsDlss));
                 OnPropertyChanged(nameof(SupportsReflex));
@@ -146,9 +149,8 @@ namespace AstroHybrid.App.ViewModels
                     text += " DLSS, Reflex and frame generation use this card.";
                 else if (hardware.Gpus.Any(g => g.RtxSeries >= 20))
                     text += " The NVIDIA options need the RTX card: pick it, or Automatic, to use them.";
-                var selected = hardware.SelectedGpu;
-                if (selected != null && selected.SupportsXess && selected.RtxSeries < 20)
-                    text += selected.XessXmx ? " Intel XeSS runs on this card's XMX engines." : " Intel XeSS runs on this card.";
+                if (HasXess && hardware.RtxSeries < 20)
+                    text += HasXessXmx ? " Intel XeSS runs on this card's XMX engines." : " Intel XeSS runs on this card.";
                 return text;
             }
         }
@@ -320,7 +322,8 @@ namespace AstroHybrid.App.ViewModels
 
         // Upscaling: Auto, Off and only the upscalers this card supports.
         private bool HasDlss => _mainViewModel.HardwareInfo?.SupportsDlss == true;
-        private bool HasXess => _mainViewModel.HardwareInfo?.SupportsXess == true;
+        private bool SupportsXess => _mainViewModel.HardwareInfo?.SupportsXess == true;
+        private bool HasXess => SupportsXess && _mainViewModel.XessRuntimeInstalled;
         private bool HasXessXmx => _mainViewModel.HardwareInfo?.XessXmx == true;
 
         public string[] UpscaleLabels
@@ -328,7 +331,9 @@ namespace AstroHybrid.App.ViewModels
             get
             {
                 var hw = _mainViewModel.HardwareInfo;
-                var bestUpscale = hw != null ? HardwareDetector.RecommendUpscaler(hw, _mainViewModel.Settings.Size) : 0;
+                var bestUpscale = hw != null
+                    ? HardwareDetector.RecommendUpscaler(hw, _mainViewModel.Settings.Size, _mainViewModel.XessRuntimeInstalled)
+                    : 0;
                 var labels = new List<string> { "Auto - " + UpscalerName(bestUpscale) };
                 labels.Add("Off - the game's own upscaling");
                 if (HasDlss) labels.Add("NVIDIA DLSS - sharper image");
@@ -354,11 +359,12 @@ namespace AstroHybrid.App.ViewModels
         private static string UpscalerName(int value) =>
             value == 1 ? "NVIDIA DLSS" : value == 2 ? "AMD FSR" : value == 3 ? "Intel XeSS" : "the game's own upscaling";
 
-        // Shown under the upscaler choice while XeSS is picked.
-        public bool ShowXessNote => _mainViewModel.Settings.Upscale == 3 && HasXess;
-        public string XessNote => HasXessXmx
-            ? "XeSS replaces the game's temporal upscale pass with Intel's, on this GPU's XMX engines. It builds its shaders while the game starts; until then the game's own upscaling shows. Intel's frame generation (XeSS-FG) is D3D12-only; AMD FSR frame generation (below) works together with XeSS."
-            : "XeSS replaces the game's temporal upscale pass with Intel's (DP4a path on this GPU). It builds its shaders while the game starts; until then the game's own upscaling shows.";
+        public bool ShowXessNote => SupportsXess && (!_mainViewModel.XessRuntimeInstalled || _mainViewModel.Settings.Upscale == 3);
+        public string XessNote => !_mainViewModel.XessRuntimeInstalled
+            ? "XeSS needs the Intel SDK's libxess.dll next to the game or AstroHybrid.exe."
+            : HasXessXmx
+                ? "XeSS replaces the game's temporal upscale pass with Intel's, on this GPU's XMX engines. It builds its shaders while the game starts; until then the game's own upscaling shows. Intel's frame generation (XeSS-FG) is D3D12-only; AMD FSR frame generation (below) works together with XeSS."
+                : "XeSS replaces the game's temporal upscale pass with Intel's (DP4a path on this GPU). It builds its shaders while the game starts; until then the game's own upscaling shows.";
 
         // FSR 4.1.2 (machine learning) runs on Radeon RX 9000 cards and, through the AMD FSR SDK 2.4 runtime's
         // INT8 model, on RX 6000 / RX 7000 (verified on an RX 6800 XT); the renderer falls back to FSR 3.1 elsewhere.
@@ -547,7 +553,8 @@ namespace AstroHybrid.App.ViewModels
                 var st = _mainViewModel.Settings;
                 var parts = new List<string>();
                 parts.Add(st.Lighting == 1 ? "ray-traced lighting" : "faster lighting");
-                parts.Add(st.Upscale == 1 ? "DLSS upscaling" : st.Upscale == 2 ? "AMD FSR upscaling" : st.Upscale == 3 ? "Intel XeSS upscaling" : "the game's own upscaling");
+                var upscale = _mainViewModel.EffectiveUpscale;
+                parts.Add(upscale != 0 ? UpscalerName(upscale) + " upscaling" : "the game's own upscaling");
                 if (st.FrameGenMode != 0)
                 {
                     var targetValues = new[] { 0, 50, 60, 90, 120, 144, 165 };
@@ -671,7 +678,7 @@ namespace AstroHybrid.App.ViewModels
                 else if (_mainViewModel.HardwareInfo.RtxSeries >= 20)
                     return $"{gpu}: DLSS + Reflex available (NVIDIA Frame Gen needs RTX 40+" +
                            (IsFsrFrameGenInstalled ? "; AMD FSR frame generation works on this card)" : ")");
-                else if (_mainViewModel.HardwareInfo.GpuVendor == "Intel" && _mainViewModel.HardwareInfo.SupportsXess)
+                else if (_mainViewModel.HardwareInfo.GpuVendor == "Intel" && HasXess)
                     return $"{gpu}: Intel XeSS{(_mainViewModel.HardwareInfo.XessXmx ? " (XMX)" : "")} and AMD FSR upscaling" +
                            (IsFsrFrameGenInstalled ? ", AMD FSR frame generation" : "") + " available (Reflex needs an NVIDIA RTX card)";
                 else

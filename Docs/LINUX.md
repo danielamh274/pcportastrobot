@@ -166,12 +166,14 @@ RADV. It is opt-in and off by default.
   `FSR4_SDK_DIR=/path/to/FidelityFX-SDK-2.4.0-custom Tools/fsr4/build.sh`.
   Outputs `Build/fsr4` (provider `.so`s plus assets extracted from the user's
   signed AMD DLL; nothing under `Build/` is committed).
-- The Kyty hook is
-  `Source/kyty-hybrid-linux/0004-feat-linux-opt-in-FSR-4-1-2-upscale.patch`,
-  applied by `Tools/linux/prepare-kyty.sh patched`; it is inert unless enabled.
+- FSR requires a Kyty build with the
+  [optional Linux FSR hook](../Source/kyty-hybrid-linux/optional/0004-feat-linux-opt-in-FSR-4-1-2-upscale.patch).
+  The default Linux build applies the patches in the parent directory. Use the source checkout for the provider build scripts.
 - Enable it in the launcher (**Graphics → Upscaling → FSR 4.1.2 - FidelityFX
   (experimental)**) or with `ASTROHYBRID_FSR4=1 Tools/linux/run.sh run --hybrid`.
-  The row stays disabled until `Build/RunHybrid/fsr4` exists.
+  The launcher checks for both `libamd_fidelityfx_loader_vk.so` and
+  `libamd_fidelityfx_upscaler_vk.so` under `Build/RunHybrid/fsr4`. The provider
+  checks GPU support and loads its assets when the game runs.
 - `ASTROHYBRID_FSR4_TARGET=1` asks the hook to clamp the game's dynamic scene
   targets to 1920x1080. Measured on 2026-11-14: the title and menus clamp, but
   gameplay floors at 2432, so FSR 4 runs at the game's own 1.15–1.58x sizes. The

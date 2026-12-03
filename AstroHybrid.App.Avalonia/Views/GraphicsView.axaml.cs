@@ -81,6 +81,9 @@ public partial class GraphicsView : UserControl, IPageRefresh
         Loaded += (_, _) => RefreshPage();
     }
 
+    private const string Fsr3Label = "FSR 3.1 - FidelityFX (experimental)";
+    private const string Fsr4Label = "FSR 4.1.2 - FidelityFX (experimental)";
+
     public void RefreshPage()
     {
         _loading = true;
@@ -110,24 +113,22 @@ public partial class GraphicsView : UserControl, IPageRefresh
             ? "Renders at the 21:9 aspect; 16:9 users keep the original framing."
             : "The 21:9 patch is not in this runtime; re-run setup to build it.";
 
-        // Upscaling: the Windows row is DLSS, which needs the NVIDIA NGX runtime. On
-        // Linux the same slot carries FSR 4.1.2 when the provider has been staged.
         var fsr4Ready = _backend.Fsr4ProviderReady;
         var fsr3Ready = _backend.Fsr3ProviderReady;
         var options = new List<string> { "Game's own temporal upscale (default)" };
-        if (fsr3Ready) options.Add("FSR 3.1 - FidelityFX (experimental)");
-        if (fsr4Ready) options.Add("FSR 4.1.2 - FidelityFX (experimental)");
+        if (fsr3Ready) options.Add(Fsr3Label);
+        if (fsr4Ready) options.Add(Fsr4Label);
         UpscaleBox.ItemsSource = options;
         UpscaleBox.SelectedIndex = _settings.Fsr switch
         {
-            "fsr3" when fsr3Ready => options.IndexOf("FSR 3.1 - FidelityFX (experimental)"),
-            "fsr4" when fsr4Ready => options.IndexOf("FSR 4.1.2 - FidelityFX (experimental)"),
+            "fsr3" when fsr3Ready => options.IndexOf(Fsr3Label),
+            "fsr4" when fsr4Ready => options.IndexOf(Fsr4Label),
             _ => 0,
         };
         UpscaleBox.IsEnabled = fsr3Ready || fsr4Ready;
-        UpscaleNote.Text = (fsr3Ready || fsr4Ready)
-            ? "FSR 4.1.2 replaces the game's final upscale with the FidelityFX provider. The game's dynamic resolution still picks the input size, so the gain depends on the scene."
-            : "DLSS needs the NVIDIA NGX runtime, which is Windows-only. Run Tools/fsr4/build.sh to stage the FSR 4.1.2 provider and enable an upscaler here.";
+        UpscaleNote.Text = UpscaleBox.IsEnabled
+            ? "FSR uses the game's dynamic render resolution. A compatible Kyty build and GPU are required."
+            : "The game uses its own temporal upscaler. See Docs/LINUX.md for the optional FSR providers and build requirements.";
 
         // Ray Tracing is the lighting build: 0 is the patched Non-RT executable,
         // 1 is the base executable with Kyty's software ray tracing.
@@ -227,23 +228,12 @@ public partial class GraphicsView : UserControl, IPageRefresh
         await Dispatcher.UIThread.InvokeAsync(() => ApplyLowLatencySupport(supported));
     }
 
-    // The choices follow the shape of the Resolution; the saved choice stays while Start in fullscreen disables the row.
-    private void RefreshWindowSize()
-    {
-        var wasLoading = _loading;
-        _loading = true;
-        WindowSizeBox.ItemsSource = WindowSizeOptions.Labels(_settings.Width, _settings.Height);
-        WindowSizeBox.SelectedIndex = WindowSizeOptions.Normalize(_settings.WindowSize);
-        WindowSizeBox.IsEnabled = !_settings.Fullscreen;
-        WindowSizeNote.Text = WindowSizeOptions.Description;
-        _loading = wasLoading;
-    }
-
-    private void OnCommitted(object? sender, SelectionChangedEventArgs e) => Commit();
+    private void OnCommitted(object? sender, SelectionChangedEventArgs e) =>
+        Commit(updateUpscale: sender == UpscaleBox);
 
     private void OnCheckCommitted(object? sender, RoutedEventArgs e) => Commit();
 
-    private void Commit()
+    private void Commit(bool updateUpscale = false)
     {
         if (_loading)
         {
@@ -267,13 +257,15 @@ public partial class GraphicsView : UserControl, IPageRefresh
         _settings.VSync = VsyncBox.IsChecked == true;
         _settings.LowLatency = LowLatencyBox.IsChecked == true && LowLatencyBox.IsEnabled;
         _settings.Lighting = RayTracingBox.SelectedIndex == 1 ? 1 : 0;
-        var chosen = UpscaleBox.IsEnabled && UpscaleBox.SelectedIndex > 0
-            ? UpscaleBox.SelectedItem as string
-            : null;
-        _settings.Fsr = chosen is null ? ""
-            : chosen.StartsWith("FSR 3.1") ? "fsr3"
-            : chosen.StartsWith("FSR 4.1.2") ? "fsr4"
-            : "";
+        if (updateUpscale)
+        {
+            _settings.Fsr = (UpscaleBox.SelectedItem as string) switch
+            {
+                Fsr3Label => "fsr3",
+                Fsr4Label => "fsr4",
+                _ => "",
+            };
+        }
         _settings.OverlayMode = OverlayBox.SelectedIndex >= 0 ? OverlayValues[OverlayBox.SelectedIndex] : "";
 
         RayTracingNote.Text = _settings.Lighting == 1

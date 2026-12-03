@@ -396,7 +396,7 @@ namespace AstroHybrid.App.Services
             return buffer.ToString();
         }
 
-        internal static int RecommendUpscaler(HardwareInfo pc, int size)
+        internal static int RecommendUpscaler(HardwareInfo pc, int size, bool xessInstalled)
         {
             if (pc.RtxSeries >= 20)
             {
@@ -416,7 +416,7 @@ namespace AstroHybrid.App.Services
             }
 
             // Intel Arc and Iris Xe use XeSS, with XMX acceleration where the GPU has it.
-            return pc.GpuVendor == "Intel" && pc.SupportsXess ? 3 : 0;
+            return xessInstalled && pc.GpuVendor == "Intel" && pc.SupportsXess ? 3 : 0;
         }
 
         public string GetBestSettingsSummary(HardwareInfo info)
