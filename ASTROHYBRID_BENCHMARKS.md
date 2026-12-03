@@ -79,14 +79,15 @@ Both capped on-foot replays held at least 59.9 FPS in every ten-second window. T
 
 ### Additional level openings at the 60 FPS cap
 
-These runs used the patched renderer and libc from the combined comparison above. Each run booted from the same private save, applied timed controller input after landing, and captured the character's position before and after the measured window. The local near-60 target calls for a mean of at least 58 FPS and at least 57 FPS in every complete ten-second window. The frame interval statistics expose shorter hitches.
+These runs used the patched renderer and libc from the combined comparison above. Each run booted from the same private save, applied timed controller input after landing, and captured the endpoint. We also captured the starting position on both beach and canyon routes and the second Final Encore boot. The local near-60 target calls for a mean of at least 58 FPS and at least 57 FPS in every complete ten-second window. The frame interval statistics expose shorter hitches.
 
 | Section | Boots | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | 1% low FPS | Intervals >33.3 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Final Encore, opening-room floor to the raised gift shelf | 2 | 60.0 | 59.9 | 17.0 | 58.5 | 0 / 2,288 |
 | Creamy Canyon, snowy approach to the sprinkle-covered platform | 1 | 60.0 | 59.9 | 17.1 | 58.2 | 0 / 1,144 |
 | Turtles in Trash, first turtle shell to the footballs on the beach | 2 | 59.6 | 58.5 | 17.2 | 42.7 | 3 / 2,272 |
 
-The Creamy Canyon route began 26 seconds after the named level start and the Turtles in Trash route began after 28 seconds. The controller replay lasted 18 seconds, followed by one neutral second before the end acknowledgement. These samples cover the opening traversal in each level. The Turtles in Trash boots averaged 59.3 and 60.0 FPS. Its three intervals above 33.3 ms occurred in the first boot.
+The Creamy Canyon route began 26 seconds after the named level start and the Turtles in Trash route began after 28 seconds. The controller replay lasted 18 seconds, followed by one neutral second before the end acknowledgement. Both Final Encore boots ended on the raised shelf beside the unopened gift. Two additional Creamy Canyon attempts stopped producing native flips during the fly-in and never reached the traversal window. These samples cover the opening traversal in each level. The Turtles in Trash boots averaged 59.3 and 60.0 FPS. Its three intervals above 33.3 ms occurred in the first boot.
 
 `Tests/replay_opening_route.py` replays these inputs with Python 3 and the guest controller command-file interface. Choose `creamy-canyon-01`, `turtles-in-trash-01` or `encore-shelf-01`. Point `APS5_PAD_INPUT_FILE`, `KYTY_LIVE_FILE` and `KYTY_FRAME_TIMES_LOG` to `pad.txt`, `live.txt` and `frames.csv` in a dedicated run directory, using Windows-visible paths for the game. Start the script before launching the game with a fresh log. The Creamy Canyon smoke test of this command delivered 1,141 native flips at 59.790 FPS and reached the sprinkle-platform rim.
 
