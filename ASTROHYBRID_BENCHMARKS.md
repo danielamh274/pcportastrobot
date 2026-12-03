@@ -83,8 +83,10 @@ On Wine, `sceKernelStat`, `sceKernelCheckReachability` and ordinary read-only `s
 
 | Opening ship, first minute | Boots | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | 1% low FPS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Reuse off | 1 | 53.3 | 21.2 | 66.7 | 14.0 |
-| Reuse on | 1 | 56.1 | 37.5 | 50.0 | 19.8 |
+| Reuse off | 2 | 53.3 | 20.9 | 66.7 | 14.0 |
+| Reuse on | 2 | 55.9 | 36.7 | 50.0 | 18.5 |
+
+The first pair ran off then on. Its slowest ten seconds improved from 21.2 to 37.5 FPS. With the boot order reversed, the same window metric improved from 20.9 to 36.7 FPS.
 
 The rebuilt libraries retain all 2,282 original libc export ordinals and all 1,944 libkernel ordinals. The optional libc bridge occupies the new ordinal 2,283. A Wine fixture verified missing-file reads, metadata and reachability followed by successful access immediately after creating the file from the host. The extended case test also passed with the updated kernel and the older libc. Two broader Wine tests failed on the baseline and all three candidate configurations during random-device/directory tests and a renamed directory handle check, respectively.
 
@@ -120,6 +122,8 @@ We measured two sections inside `underwater_aerial_garden` using the 60 FPS-cap 
 ### Rotating platforms and Mighty Chewy
 
 With the same 60 FPS cap, an approximately 20.3-second Trapped in Time tower route averaged 51.2 native FPS. The slowest ten seconds ran at 50.7 FPS, p99 was 33.5 ms, and the 1% low was 29.7 FPS. Astro boosted repeatedly under the lower moving flipper, then returned to the patterned floor. The command processor was busy for 19.51 ms per flip. This private start fixture activates the final tower geometry. The natural cave-exit streaming state is still under investigation.
+
+A 14.55-second Dashing Dillo replay from the safe green triangle to the first spiked platform delivered 873 native flips at 60.0 FPS. The slowest ten seconds held 59.9 FPS, p99 was 16.8 ms, and all 872 complete intervals were under 33.3 ms. The electrified crossing ahead of the endpoint needs separate coverage.
 
 In Dashing Dillo, the private start placed the original armadillo and Astro on the safe triangle beside the second rotating disk. A mounted jump landed on the solid wedge between the wires. Video and full-window screenshots showed the rider following the platform as it rotated from 5.21 through 6.60 seconds of the replay. That bracket delivered 83 native flips, about 59.7 FPS. A later electrical hit separated Astro from the ball. The recording used 30 frames per second independently of the game's 60 FPS cap. The matched symptoms and original report are in [issue #402](https://github.com/imnotsharingmyname/pcportastrobot/issues/402).
 
