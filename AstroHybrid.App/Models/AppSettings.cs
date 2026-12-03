@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text.Json.Serialization;
 using AstroHybrid.App.Services;
 
@@ -117,6 +118,15 @@ namespace AstroHybrid.App.Models
         // (0 = off, 100 = as the game asks; #160).
         [JsonPropertyName("triggerStrength")]
         public int TriggerStrength { get; set; } = 100;
+
+        // Keyboard & Mouse bindings: Kyty control name -> main and second key (Services/KeyBindings.cs);
+        // null keeps the defaults.
+        [JsonPropertyName("keyBindings")]
+        public Dictionary<string, string?[]>? KeyBindings { get; set; }
+
+        // Mouse camera speed (Kyty's MouseSensitivity, 0.1-5).
+        [JsonPropertyName("mouseSensitivity")]
+        public double MouseSensitivity { get; set; } = 1.0;
 
         // Installation settings
         [JsonPropertyName("installPath")]

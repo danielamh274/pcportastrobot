@@ -1,5 +1,8 @@
 using System;
+using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Linq;
+using System.Windows.Input;
 using AstroHybrid.App.Models;
 using AstroHybrid.App.Services;
 
@@ -15,7 +18,8 @@ namespace AstroHybrid.App.ViewModels
             _mainViewModel.PropertyChanged += (sender, e) => OnPropertyChanged(string.Empty);
         }
 
-        public string[] ControllerLabels => new[] { "Auto - the controller you press (recommended)", "PlayStation (DualSense, DualShock 4)", "Xbox", "Switch Pro (and compatible pads)", "Other / generic" };
+        // Index 5 is KeyBindings.KeyboardControllerIndex.
+        public string[] ControllerLabels => new[] { "Auto - the controller you press (recommended)", "PlayStation (DualSense, DualShock 4)", "Xbox", "Switch Pro (and compatible pads)", "Other / generic", "Keyboard & Mouse" };
 
         public int ControllerIndex
         {
@@ -26,11 +30,13 @@ namespace AstroHybrid.App.ViewModels
                 {
                     _mainViewModel.Settings.Controller = value;
                     OnPropertyChanged();
+                    OnPropertyChanged(nameof(IsKeyboardMode));
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
             }
         }
 
+<<<<<<< HEAD
         public string[] PromptLabels => new[] { ControllerPrompts.PlayStationLabel, ControllerPrompts.XboxLabel };
 
         public int PromptIndex
@@ -45,6 +51,59 @@ namespace AstroHybrid.App.ViewModels
                     OnPropertyChanged();
                     _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
                 }
+=======
+        public bool IsKeyboardMode => ControllerIndex == KeyBindings.KeyboardControllerIndex;
+
+        private ObservableCollection<KeyBindingRow>? _keyRows;
+
+        public ObservableCollection<KeyBindingRow> KeyRows => _keyRows ??= new ObservableCollection<KeyBindingRow>(
+            KeyBindings.Actions.Select(action => new KeyBindingRow(action)));
+
+        // Sets one key slot (0 main, 1 second) of an action; null clears it. A key drives one action, so it
+        // leaves any other slot that had it.
+        public void AssignKey(KeyBindingRow row, int slot, string? key)
+        {
+            var bindings = KeyBindings.Effective(_mainViewModel.Settings);
+            if (key != null)
+            {
+                foreach (var keys in bindings.Values)
+                {
+                    for (int i = 0; i < keys.Length; i++)
+                    {
+                        if (keys[i] == key) keys[i] = null;
+                    }
+                }
+            }
+            bindings[row.Control][slot] = key;
+            _mainViewModel.Settings.KeyBindings = bindings;
+            RefreshKeyRows();
+            _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+        }
+
+        public ICommand ResetKeysCommand => new RelayCommand(() =>
+        {
+            _mainViewModel.Settings.KeyBindings = null;
+            RefreshKeyRows();
+            _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+        });
+
+        private void RefreshKeyRows()
+        {
+            var bindings = KeyBindings.Effective(_mainViewModel.Settings);
+            foreach (var row in KeyRows) row.Update(bindings[row.Control]);
+        }
+
+        public double MouseSensitivity
+        {
+            get => KeyBindings.ClampSensitivity(_mainViewModel.Settings.MouseSensitivity);
+            set
+            {
+                double clamped = Math.Round(KeyBindings.ClampSensitivity(value), 1);
+                if (Math.Abs(_mainViewModel.Settings.MouseSensitivity - clamped) < 0.001) return;
+                _mainViewModel.Settings.MouseSensitivity = clamped;
+                OnPropertyChanged();
+                _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+>>>>>>> refs/remotes/upstream/pr/423
             }
         }
 
@@ -218,5 +277,33 @@ namespace AstroHybrid.App.ViewModels
             : "None detected";
 
         public void RefreshControllers() => _mainViewModel.RefreshControllersCommand.Execute(null);
+    }
+
+    // One action on the Keyboard & Mouse card: its label and two key slots.
+    public class KeyBindingRow : ViewModelBase
+    {
+        private string?[] _keys = new string?[2];
+
+        public KeyBindingRow(KeyBindings.Action action)
+        {
+            Control = action.Control;
+            Label = action.Label;
+            if (MainWindowViewModel.Current is MainWindowViewModel main)
+            {
+                Update(KeyBindings.Effective(main.Settings)[Control]);
+            }
+        }
+
+        public string Control { get; }
+        public string Label { get; }
+        public string MainKey => KeyBindings.Display(_keys[0]);
+        public string SecondKey => KeyBindings.Display(_keys[1]);
+
+        public void Update(string?[] keys)
+        {
+            _keys = keys;
+            OnPropertyChanged(nameof(MainKey));
+            OnPropertyChanged(nameof(SecondKey));
+        }
     }
 }

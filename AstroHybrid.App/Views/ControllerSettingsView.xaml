@@ -45,12 +45,75 @@
                     </Grid>
 
                     <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,8,0,0" TextWrapping="Wrap">
-                        Auto detects the controller you press. PlayStation and Switch Pro controllers support motion and haptics. Xbox controllers use View/Back button for tilt.
+                        Auto detects the controller you press. PlayStation and Switch Pro controllers support motion and haptics. Xbox controllers use View/Back button for tilt. Keyboard &amp; Mouse plays with the keys below and turns the camera with the mouse; controllers are ignored.
                     </TextBlock>
 
                     <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,4,0,0" TextWrapping="Wrap">
                         Changes the button icons displayed in the game.
                     </TextBlock>
+                </StackPanel>
+            </Border>
+
+            <!-- Keyboard & Mouse -->
+            <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20"
+                    Visibility="{Binding IsKeyboardMode, Converter={StaticResource BooleanToVisibilityConverter}}">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Keyboard &amp; Mouse" Style="{StaticResource SectionHeaderStyle}"/>
+                        <Button Grid.Column="1" Content="Reset to defaults" Command="{Binding ResetKeysCommand}"
+                                Style="{StaticResource TextButtonStyle}"/>
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                        <TextBlock Text="Mouse sensitivity" Style="{StaticResource BodyTextStyle}" VerticalAlignment="Center" Width="150"/>
+                        <Slider Minimum="0.1" Maximum="5" TickFrequency="0.1" IsSnapToTickEnabled="True" Width="220"
+                                Value="{Binding MouseSensitivity, Mode=TwoWay}" VerticalAlignment="Center"/>
+                        <TextBlock Text="{Binding MouseSensitivity, StringFormat={}{0:0.0}}" Margin="12,0,0,0" VerticalAlignment="Center"
+                                   Style="{StaticResource BodyTextStyle}"/>
+                    </StackPanel>
+
+                    <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,10,0,6" TextWrapping="Wrap"
+                               Text="Click a key box, then press a key, or click that box with the mouse button you want. Right-click a box to clear it; click anywhere else to cancel. F7 frees the mouse cursor in the game. For tilt moves (monkey climbing), turn on Controller Tilt Assist in the game's accessibility options: it moves them to WASD."/>
+
+                    <!-- Column headers, aligned with the key boxes below -->
+                    <Grid Margin="0,6,0,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="138"/>
+                            <ColumnDefinition Width="130"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Action" Style="{StaticResource MutedTextStyle}"/>
+                        <TextBlock Grid.Column="1" Text="Key" Style="{StaticResource MutedTextStyle}"/>
+                        <TextBlock Grid.Column="2" Text="Second key" Style="{StaticResource MutedTextStyle}"/>
+                    </Grid>
+
+                    <ItemsControl ItemsSource="{Binding KeyRows}" Focusable="False">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Grid Margin="0,6,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="138"/>
+                                        <ColumnDefinition Width="130"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{Binding Label}" Style="{StaticResource BodyTextStyle}"
+                                               VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,10,0"/>
+                                    <Button Grid.Column="1" Content="{Binding MainKey}" Tag="0" Margin="0,0,8,0"
+                                            Style="{StaticResource SecondaryButtonStyle}" MinWidth="0" MinHeight="34" Padding="10,6"
+                                            Click="KeySlot_Click" MouseRightButtonDown="KeySlot_RightClick"
+                                            AutomationProperties.Name="{Binding Label, StringFormat=Main key: {0}}"/>
+                                    <Button Grid.Column="2" Content="{Binding SecondKey}" Tag="1"
+                                            Style="{StaticResource SecondaryButtonStyle}" MinWidth="0" MinHeight="34" Padding="10,6"
+                                            Click="KeySlot_Click" MouseRightButtonDown="KeySlot_RightClick"
+                                            AutomationProperties.Name="{Binding Label, StringFormat=Second key: {0}}"/>
+                                </Grid>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
                 </StackPanel>
             </Border>
 

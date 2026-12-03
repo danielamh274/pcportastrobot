@@ -1,0 +1,108 @@
+From bdd913191e2928ebb8064f55a1c2839ee101446f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?M=C3=BCcahit=20P=C3=BCren?= <mucahitpuren@gmail.com>
+Date: Tue, 1 Dec 2026 18:18:00 +0300
+Subject: [PATCH] Keyboard and mouse bindings from the launcher
+
+ASTROHYBRID_KEYMAP=<file> fills Kyty's keymap from a file the launcher writes (one Control=Input
+per line, the syntax of kyty_emulator --keymap; '#' starts a comment); the hybrid bridge never
+filled it before, so the keyboard kept Kyty's built-in layout. A control may now have several keys
+(a main and a second key); a key still drives one control. Escape is no longer reserved: system
+dialogs read it before the bindings, so it can be the game's Options (pause). ASTROHYBRID_MOUSE_CAMERA=1
+turns the mouse-to-right-stick camera on at start, as F7 would; F7 still frees the cursor.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/graphics/presentation/window/hostInput.cpp | 16 ++++++++++++----
+ src/hybrid/kytyGpuBridge.cpp                   | 18 ++++++++++++++++++
+ 2 files changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/src/graphics/presentation/window/hostInput.cpp b/src/graphics/presentation/window/hostInput.cpp
+index 80d64eea..7e62b6f6 100644
+--- a/src/graphics/presentation/window/hostInput.cpp
++++ b/src/graphics/presentation/window/hostInput.cpp
+@@ -215,9 +215,11 @@ uint8_t MouseButtonFromName(std::string_view name) {
+ 	return button != buttons.end() ? button->second : 0;
+ }
+ 
++// A control may have several keys (ASTROHYBRID_KEYMAP lists a main and a second key); a key or mouse
++// button drives one control, so a later binding of the same key replaces the earlier one.
++// shortcut: two keys held on one button release it when either is let go; track per-key state if that matters.
+ bool Conflicts(const Binding& first, const Binding& second) {
+-	return first.control == second.control ||
+-	       (first.key != SDLK_UNKNOWN && first.key == second.key) ||
++	return (first.key != SDLK_UNKNOWN && first.key == second.key) ||
+ 	       (first.mouse_button != 0 && first.mouse_button == second.mouse_button);
+ }
+ 
+@@ -260,7 +262,8 @@ public:
+ 				}
+ 			}
+ 
+-			const bool reserved = binding.key == SDLK_ESCAPE || binding.key == SDLK_F1 ||
++			// Escape is free for the game (Options): system dialogs read it before the bindings do.
++			const bool reserved = binding.key == SDLK_F1 ||
+ 			                      binding.key == SDLK_F2 || binding.key == SDLK_F7 ||
+ 			                      binding.key == SDLK_F8 || binding.key == SDLK_F11;
+ 			if (binding.control == INVALID_CONTROL || reserved ||
+@@ -348,7 +351,7 @@ private:
+ 		m_bindings[m_size++] = binding;
+ 	}
+ 
+-	std::array<Binding, CONTROL_INFO.size()> m_bindings {};
++	std::array<Binding, CONTROL_INFO.size() * 2> m_bindings {};
+ 	std::array<std::size_t, PAD_SOURCES.size()> m_pad_controls = [] {
+ 		std::array<std::size_t, PAD_SOURCES.size()> a {};
+ 		a.fill(INVALID_CONTROL);
+@@ -788,6 +791,11 @@ void HostInputInit(SDL_Window* window) {
+ 	if (Config::HideCursorEnabled()) {
+ 		g_cursor_hide_at = SDL_GetTicks() + CURSOR_IDLE_HIDE_MS;
+ 	}
++	// ASTROHYBRID_MOUSE_CAMERA=1 (the launcher's Keyboard & Mouse mode): the mouse drives the camera
++	// from the start, as F7 would turn it on; F7 still releases the cursor.
++	if (const char* value = std::getenv("ASTROHYBRID_MOUSE_CAMERA"); value != nullptr && std::strcmp(value, "1") == 0) {
++		HostInputToggleMouseToJoystick();
++	}
+ }
+ 
+ void HostInputShutdown() {
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 5d9aa65f..f8b94a5a 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -48,8 +48,10 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <fstream>
+ #include <mutex>
+ #include <set>
++#include <string>
+ #include <thread>
+ 
+ #if defined(_WIN32)
+@@ -623,6 +625,22 @@ void RendererThread() {
+ 			options.controller_vibration_intensity =
+ 			    static_cast<uint32_t>(std::clamp(std::atoi(rumble), 0, 100));
+ 		}
++		// ASTROHYBRID_KEYMAP=<file>: keyboard/mouse/pad bindings written by the launcher, one
++		// Control=Input per line (the syntax of Kyty's --keymap; '#' starts a comment). Any binding
++		// replaces the whole default keyboard layout, so the file lists every key.
++		if (const char* path = std::getenv("ASTROHYBRID_KEYMAP"); path != nullptr && path[0] != '\0') {
++			std::ifstream file(path);
++			for (std::string line; std::getline(file, line);) {
++				if (!line.empty() && line.back() == '\r') {
++					line.pop_back();
++				}
++				if (!line.empty() && line[0] != '#') {
++					options.keymap.push_back(line);
++				}
++			}
++			Log(0, "input: %zu bindings from %s%s", options.keymap.size(), path,
++			    file.is_open() ? "" : " (could not open it)");
++		}
+ 		subsystems.Initialize<Config::Lifecycle>();
+ 		Config::Load(options);
+ 		subsystems.Initialize<Log::Lifecycle>();
+-- 
+2.56.1.windows.1
+

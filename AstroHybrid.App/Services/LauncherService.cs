@@ -512,6 +512,23 @@ namespace AstroHybrid.App.Services
             {
                 env["ASTROHYBRID_PAD_PREFER"] = padValues[settings.Controller];
             }
+            // Keyboard & Mouse: the keyboard is player 1 and pads are ignored; the mouse turns the camera.
+            if (settings.Controller == KeyBindings.KeyboardControllerIndex)
+            {
+                env["KYTY_HOST_INPUT_ONLY"] = "1";
+                env["ASTROHYBRID_MOUSE_CAMERA"] = "1";
+            }
+            // Key bindings in every mode (the keyboard also works next to a pad). Relative: the game runs in
+            // Build\RunHybrid (Run-AstroHybrid.bat), and Kyty opens the name with the narrow C runtime.
+            try
+            {
+                KeyBindings.WriteFile(Path.Combine(_rootDirectory, "Build", "RunHybrid"), settings);
+                env["ASTROHYBRID_KEYMAP"] = KeyBindings.FileName;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                // Without the file Kyty keeps its built-in keyboard layout.
+            }
 
             // Vibration strength in percent (0-200); the Switch boost follows it instead of being a flat
             // 96 of 255, which made low strengths louder than the setting itself (#36).
