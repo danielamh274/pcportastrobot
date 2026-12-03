@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay a stock opening through a dedicated APS5_PAD_INPUT_FILE."""
+"""Replay a benchmark route through a dedicated APS5_PAD_INPUT_FILE."""
 
 import argparse
 import os
@@ -9,7 +9,7 @@ import time
 
 
 # Each row contains the offset, hold time (both in ms), button mask and left stick X/Y.
-# Right stick is centered throughout. The last row preserves the measured duration.
+# Rows may include right stick X/Y. Omitted axes default to 128 (centered).
 ROUTES = {
     "creamy-canyon-01": (
         (250, 850, 0, 128, 20),
@@ -63,6 +63,36 @@ ROUTES = {
         (12900, 400, 0, 128, 56),
         (17500, 500, 0, 128, 128),
     ),
+    "dashing-dillo-wedge-01": (
+        (450, 200, 0, 128, 128),
+        (2280, 125, 0, 94, 128),
+        (2900, 125, 0, 162, 128),
+        (5630, 125, 0, 162, 128),
+        (6250, 125, 0, 94, 128),
+        (9200, 130, 0, 128, 108),
+        (9760, 130, 0, 128, 149),
+        (12490, 270, 0, 76, 14),
+        (12760, 680, 16384, 36, 16),
+        (13440, 820, 0, 128, 128),
+    ),
+    # Chewy uses the recorded submission offsets, rounded to the nearest ms.
+    "mighty-chewy-roof-01": (
+        (0, 2170, 0, 128, 13),
+        (2170, 310, 16384, 146, 14),
+        (2480, 900, 512, 146, 14),
+        (3832, 480, 0, 128, 16),
+        (4136, 410, 0, 188, 135),
+        (4618, 650, 32768, 149, 141),
+        (5458, 360, 16384, 188, 134),
+        (5953, 450, 0, 142, 173),
+        (6502, 500, 32768, 90, 134),
+        (7545, 420, 16384, 70, 123),
+        (7726, 420, 0, 113, 97),
+        (8335, 560, 32768, 146, 136),
+        (9086, 450, 0, 180, 144),
+        (9660, 420, 16384, 80, 101),
+        (10181, 220, 0, 128, 128),
+    ),
 }
 
 
@@ -70,6 +100,12 @@ LEVELS = {
     "creamy-canyon-01": ("bumper_enemy_snowy_canyon", 26),
     "turtles-in-trash-01": ("hoover_beach", 28),
     "encore-shelf-01": ("cymbal_party_land", 2),
+    "dashing-dillo-wedge-01": ("symbol_challenge_triangle3", 0),
+    "mighty-chewy-roof-01": ("enemy_gorilla", 0),
+}
+REGIONAL_TAIL_MS = {
+    "dashing-dillo-wedge-01": 100,
+    "mighty-chewy-roof-01": 350,
 }
 ENCORE_LANDING = (
     b"PLAY: SubLevelLocator sublevel_locator_space_area "
@@ -84,8 +120,8 @@ def wait_until(deadline):
         time.sleep(remaining / SECOND)
 
 
-def command(sequence, buttons=0, hold_ms=1, x=128, y=128):
-    return f"{sequence} {buttons} {hold_ms} {x} {y} 128 128\n".encode("ascii")
+def command(sequence, buttons=0, hold_ms=1, x=128, y=128, rx=128, ry=128):
+    return f"{sequence} {buttons} {hold_ms} {x} {y} {rx} {ry}\n".encode("ascii")
 
 
 def publish(path, current, replacement):
@@ -173,16 +209,16 @@ def mark(stream, path, current):
 
 
 def play(path, sequence, current, events, on_start):
+    on_start()
     try:
-        on_start()
         started = time.monotonic_ns()
-        for offset, hold, buttons, x, y in events:
+        for offset, hold, buttons, *axes in events:
             deadline = started + offset * 1_000_000
             wait_until(deadline)
             if time.monotonic_ns() >= deadline + hold * 1_000_000:
                 raise RuntimeError(f"missed the pulse scheduled at {offset} ms")
             sequence += 1
-            replacement = command(sequence, buttons, hold, x, y)
+            replacement = command(sequence, buttons, hold, *axes)
             publish(path, current, replacement)
             current = replacement
         offset, hold, *_ = events[-1]
@@ -205,7 +241,7 @@ def replay(args, run_dir):
     if args.measure:
         check_empty(live_path)
     events = ROUTES[args.route]
-    if args.manual:
+    if args.manual and log_path is None:
         play(pad_path, sequence, current, events,
              lambda: input("Press Enter when Astro is settled at the route start. "))
         return
@@ -220,14 +256,18 @@ def replay(args, run_dir):
             wait_log(log, LEVEL_START + level.encode("ascii"), 180)
             if args.route == "encore-shelf-01":
                 wait_log(log, ENCORE_LANDING, 180, guard_level=True)
-            wait_until(time.monotonic_ns() + delay * SECOND)
+            if args.manual:
+                input("Expected level started. Press Enter at the route's start landmark. ")
+            else:
+                wait_until(time.monotonic_ns() + delay * SECOND)
             if args.measure:
                 start_seq, live = mark(log, live_path, live)
             print(f"Replaying {args.route}", flush=True)
 
         play(pad_path, sequence, current, events, on_start)
         if args.measure:
-            wait_until(time.monotonic_ns() + SECOND)
+            tail_ms = REGIONAL_TAIL_MS.get(args.route, 1000)
+            wait_until(time.monotonic_ns() + tail_ms * 1_000_000)
             end_seq, _ = mark(log, live_path, live)
             print(f"Traversal window {start_seq}:{end_seq}", flush=True)
 
@@ -236,11 +276,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("route", choices=ROUTES)
     parser.add_argument("run_dir", type=Path, help="existing directory for this run's command files")
-    start = parser.add_mutually_exclusive_group(required=True)
-    start.add_argument("--log", type=Path, help="fresh launcher stdout log")
-    start.add_argument("--manual", action="store_true", help="start when you press Enter")
+    parser.add_argument("--log", type=Path, help="fresh launcher stdout log")
+    parser.add_argument("--manual", action="store_true", help="start when you press Enter")
     parser.add_argument("--measure", action="store_true", help="acknowledge traversal through KYTY_LIVE_FILE")
     args = parser.parse_args()
+    if args.route in REGIONAL_TAIL_MS:
+        if not (args.manual and args.log and args.measure):
+            parser.error("regional routes require --manual, --log and --measure")
+    elif bool(args.log) == args.manual:
+        parser.error("opening routes require exactly one of --log or --manual")
     if args.measure and not args.log:
         parser.error("--measure requires --log")
     try:

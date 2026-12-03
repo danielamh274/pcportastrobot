@@ -131,6 +131,22 @@ In Dashing Dillo, the private start placed the original armadillo and Astro on t
 
 In Mighty Chewy, the 0042 libc and libkernel and the same renderer delivered 662 native flips over 11.03 seconds at 60.0 FPS. The slowest ten seconds held 59.9 FPS, p99 was 16.8 ms, and the 1% low was 59.1 FPS. All 661 complete frame intervals were under 33.3 ms. Astro crossed the collapsing roof with the Bulldog Booster, reached the first enemy rooftop and survived the first girder attack. The boss was visible at both endpoints. Two controller-file writes landed 0.33 and 0.42 seconds later than scheduled in that boot. The later main-arena attack cycle still needs a separate run.
 
+### Trying the regional input replays from your own save
+
+Use the same command-file paths and fresh stdout log as for the opening replays. Start the script before the game, enter the named level with your controller, and play to the start landmark. Once you release the physical controls, press Enter in the replay terminal at the described position and phase. Keep the game running while the script requests its starting flip acknowledgement. Use a fresh run directory and log for each attempt.
+
+```sh
+python Tests/replay_opening_route.py dashing-dillo-wedge-01 benchmark-run --manual --log Logs/hybrid-run.out.log --measure
+python Tests/replay_opening_route.py mighty-chewy-roof-01 benchmark-run --manual --log Logs/hybrid-run.out.log --measure
+```
+
+- **Dashing Dillo.** Reach the green triangular rest platform next to the rotating spiked disk. Center the mounted armadillo on the dark triangular inset, facing the near wedge. In the recorded start view, that wedge faced the triangle and the electrical wire crossed above it. The input sequence stages the jump for 12.76 seconds from the handoff and ends with Astro still mounted on the near wedge. The disk keeps rotating during setup, so a different starting angle can change the landing.
+- **Mighty Chewy.** Equip the Bulldog Booster and approach until Chewy is active and Astro is near the middle of the cracked purple roof, facing the next roof. Begin during the first collapse sequence while Astro can still run forward. The private run's unscored approach started on the bridge with the Booster already equipped. It held the left stick at X=128 and Y=16 for 850 ms at 700 ms, then sent a neutral 100 ms pulse at 12,150 ms and waited another 350 ms after that pulse ended. Use the equivalent approach and boss phase from your save before pressing Enter. The scored inputs run forward, jump and use R2 to boost. Check that Astro reaches the first cracked blue enemy rooftop and stays alive there after the red girder strikes, with Chewy visible. The launcher prints the replay window even if Astro misses the endpoint within the same level.
+
+The initial runs used private fixtures. These commands carry over their controller input and end tails of 100 ms for Dillo and 350 ms for Chewy. Chewy's offsets use the recorded host submission times rounded to milliseconds, including the late pulses. Camera direction, position and encounter phase can vary with a manual approach, and the start marker is polled before input begins. Use matching start and end landmarks in both test arms. Stock-save phase alignment and repeatability are unverified.
+
+A live Dillo check using the public command, the same private start fixture and a scripted Enter measured 873 native flips over 14.55 seconds. The start capture shows Astro mounted on the safe triangle and the end capture shows the armadillo on the near spiked wedge. A manually played stock-save handoff still needs independent verification.
+
 ### Replaying these routes
 
 1. Use a private copy of the launcher settings and save. Enable `KYTY_FRAME_TIMES_LOG` and `KYTY_LIVE_FILE`. Set `ASTROHYBRID_DLSSG=0`, `ASTROHYBRID_FSRFG=0` and `ASTROHYBRID_FPS_LIMIT=unlimited`. Warm the cache, then alternate fresh control and patched boots, reversing their order for the second pair. Repeat with `ASTROHYBRID_FPS_LIMIT=60` to check pacing.
