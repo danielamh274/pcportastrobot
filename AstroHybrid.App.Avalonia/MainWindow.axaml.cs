@@ -125,7 +125,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var available = screen.WorkingArea.Size.ToSize(1 / screen.Scaling);
+        var available = screen.WorkingArea.Size.ToSize(screen.Scaling);
         var maxWidth = Math.Max(360, available.Width - WorkAreaMargin);
         var maxHeight = Math.Max(320, available.Height - WorkAreaMargin);
 
@@ -251,14 +251,14 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dip = screen.WorkingArea.Size.ToSize(1 / screen.Scaling);
-        var (width, height) = GraphicsView.PickResolution(dip);
+        var workArea = screen.WorkingArea.Size;
+        var (width, height) = GraphicsView.PickResolution(workArea);
 
         _settings.Width = width;
         _settings.Height = height;
         _settings.FpsLimit = 60;
         _settings.GameSpeed = true;
-        _settings.Fullscreen = width >= (int)dip.Width && height >= (int)dip.Height;
+        _settings.Fullscreen = width >= workArea.Width && height >= workArea.Height;
         _backend.SaveSettings(_settings);
 
         if (_pages.TryGetValue("Graphics", out var page) && page is GraphicsView graphics)
