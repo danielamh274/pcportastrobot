@@ -1,0 +1,470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 04:43:26 -0300
+Subject: [PATCH] perf(cp): backport int22 draw hot-path optimizations
+ (KYTY_LAZY_FIND_BUFFER, KYTY_SKIP_TARGETS_MEMO, KYTY_REBIND_LEAN)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Backport three opt-in, default-off live CP draw hot-path switches from Jetsku/KytyPS5 u59-windows-20261118-int22 (dd9f990):
+
+- KYTY_LAZY_FIND_BUFFER (default 0, live): for graphics draws without BDA (uses_dma == false), skip upfront BufferCache::FindBuffer() on read-only unformatted V# bindings in FindBuffers() and resolve on binding-memo miss in ObtainReadBinding()/ObtainBufferNow(); force the RebindAfterJoin check on those draws so any lazy buffer join re-resolves safely.
+- KYTY_REBIND_LEAN (default 0, live): hoist per-binding overhead out of RenderExecutor::RebindBuffers() — acquire ThreadWriteRangeScratch lazily on written bindings only, replace per-binding binary_search for uniform views with a precomputed 64-bit mask (with wide >=64 fallback), and hoist Config::GraphicsDebugDumpEnabled() out of NativeStorageBuffer's Vulkan object-naming path.
+- KYTY_SKIP_TARGETS_MEMO (default 0, live): memoize the previous draw's (frame, color_count, depth_id, color_ids[]) in NoteSkipTargets() to avoid repeated TextureCache::TryGetImage lookups across consecutive draws sharing the same render targets.
+- Add CpDrawHotpathTests covering UniformMask (empty, narrow <64, wide >=64), SkipTargetsMemo hit/miss transitions, and live switch parsing/toggling.
+---
+ CMakeLists.txt                                |  11 ++
+ .../host_gpu/renderer/cache/bufferCache.cpp   |   4 +
+ .../renderer/pipeline/cpDrawHotpath.h         |  75 ++++++++++++
+ .../renderer/pipeline/descriptors.cpp         |  62 ++++++++--
+ src/graphics/host_gpu/renderer/render.h       |   2 +
+ src/graphics/host_gpu/renderer/renderDraw.cpp |  16 ++-
+ tests/CpDrawHotpathTests.cpp                  | 108 ++++++++++++++++++
+ 7 files changed, 266 insertions(+), 12 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h
+ create mode 100644 tests/CpDrawHotpathTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..4f300bb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -733,6 +733,16 @@ if(LINUX)
+ 	target_link_libraries(live_switch_tests Threads::Threads)
+ endif()
+ 
++# KYTY_LAZY_FIND_BUFFER / KYTY_SKIP_TARGETS_MEMO / KYTY_REBIND_LEAN (cpDrawHotpath.h).
++add_executable(cp_draw_hotpath_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/CpDrawHotpathTests.cpp"
++)
++target_link_libraries(cp_draw_hotpath_tests common)
++target_include_directories(cp_draw_hotpath_tests PRIVATE ${inc_headers})
++if(LINUX)
++	target_link_libraries(cp_draw_hotpath_tests Threads::Threads)
++endif()
++
+ # KYTY_GUEST_PROBE (common/guestProbe.h): probes retiring while other threads run through them, and a
+ # deferred probe sharing a normal probe's address.
+ add_executable(guest_probe_tests EXCLUDE_FROM_ALL
+@@ -1247,6 +1257,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME cpu_placement_vcache_pending
+ 	         COMMAND $<TARGET_FILE:cpu_placement_tests> --vcache pending)
+ 	add_test(NAME live_switch COMMAND $<TARGET_FILE:live_switch_tests>)
++	add_test(NAME cp_draw_hotpath COMMAND $<TARGET_FILE:cp_draw_hotpath_tests>)
+ 	add_test(NAME guest_probe_retire COMMAND $<TARGET_FILE:guest_probe_tests>)
+ 	add_test(NAME guest_probe_shared COMMAND $<TARGET_FILE:guest_probe_tests> --shared)
+ 	add_test(NAME guest_probe_equals COMMAND $<TARGET_FILE:guest_probe_tests> --equals)
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index b8b4737..eda60f4 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -4172,6 +4172,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 			return hit;
+ 		}
+ 	}
++	// KYTY_LAZY_FIND_BUFFER (RenderExecutor::PrepareGraphicsBindings): the miss finds the buffer.
++	if (IsBufferInvalid(id) && g_binding_lean_miss.On()) {
++		id = FindBuffer(vaddr, size);
++	}
+ 	if (std::pair<Buffer*, uint64_t> lean {};
+ 	    g_binding_lean_miss.On() && TryLeanReadMiss(vaddr, size, epoch, before, id, lean)) {
+ 		return lean;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h b/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h
+new file mode 100644
+index 0000000..85c1a10
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h
+@@ -0,0 +1,75 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_CPDRAWHOTPATH_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_CPDRAWHOTPATH_H_
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <span>
++
++namespace Libs::Graphics::CpDrawHotpath {
++
++// KYTY_REBIND_LEAN: precomputed 64-bit membership mask for uniform buffer resource indices,
++// replacing per-binding std::ranges::binary_search in RenderExecutor::RebindBuffers.
++// Falls back to binary_search whenever any resource index is >= 64 (wide == true).
++struct UniformMask {
++	uint64_t mask = 0;
++	bool     wide = false;
++
++	void Build(std::span<const uint32_t> resources) noexcept {
++		mask = 0;
++		wide = false;
++		for (const uint32_t index: resources) {
++			if (index < 64u) {
++				mask |= uint64_t {1} << index;
++			} else {
++				wide = true;
++			}
++		}
++	}
++
++	[[nodiscard]] bool Contains(uint32_t index, std::span<const uint32_t> resources) const noexcept {
++		if (index < 64u) {
++			return ((mask >> index) & 1u) != 0;
++		}
++		if (!wide) {
++			return false;
++		}
++		return std::ranges::binary_search(resources, index);
++	}
++};
++
++// KYTY_SKIP_TARGETS_MEMO: single-entry memo for NoteSkipTargets() (renderDraw.cpp).
++// Returns true (skip redundant TextureCache::TryGetImage lookups) when the current draw's
++// frame, color target count, depth id, and color ids all match the previously noted draw.
++template <typename ImageIdT, size_t MaxColors>
++struct SkipTargetsMemo {
++	uint64_t                        frame = 0;
++	uint32_t                        count = UINT32_MAX;
++	ImageIdT                        depth {};
++	std::array<ImageIdT, MaxColors> colors {};
++
++	template <typename ColorAtFn>
++	[[nodiscard]] bool MatchOrUpdate(uint64_t cur_frame, uint32_t color_count, ImageIdT depth_id,
++	                                 ColorAtFn&& color_at) noexcept {
++		const uint32_t clamped =
++		    color_count <= MaxColors ? color_count : static_cast<uint32_t>(MaxColors);
++		bool same = (frame == cur_frame && count == color_count && depth == depth_id);
++		for (uint32_t i = 0; same && i < clamped; ++i) {
++			same = (colors[i] == color_at(i));
++		}
++		if (same && color_count <= MaxColors) {
++			return true;
++		}
++		frame = cur_frame;
++		count = color_count;
++		depth = depth_id;
++		for (uint32_t i = 0; i < clamped; ++i) {
++			colors[i] = color_at(i);
++		}
++		return false;
++	}
++};
++
++} // namespace Libs::Graphics::CpDrawHotpath
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_CPDRAWHOTPATH_H_
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 3ec93a4..e315651 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -1,4 +1,5 @@
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
++#include "graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h"
+ 
+ #include "graphics/host_gpu/renderer/drawPrep/ownedCounters.h"
+ 
+@@ -212,7 +213,8 @@ static vk::DescriptorBufferInfo
+ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
+                     const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage,
+                     uint32_t slot, uint32_t& buffer_offset,
+-                    const std::vector<GuestRange>* written_ranges, bool uniform_view) {
++                    const std::vector<GuestRange>* written_ranges, bool uniform_view,
++                    bool object_names = true) {
+ 	buffer_offset = 0;
+ 
+ 	const auto& [address, size, id] = source;
+@@ -283,6 +285,9 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 		BufferLookupStats::AddPart(BufferLookupStats::Part::Invalidate,
+ 		                           BufferLookupStats::Now() - invalidate_start);
+ 	}
++	if (!object_names) {
++		return result; // KYTY_REBIND_LEAN: no object names are wanted (RebindBuffers checked)
++	}
+ 	const char* access = "Read";
+ 	if (resource.written && resource.read) {
+ 		access = "ReadWrite";
+@@ -1945,11 +1950,16 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+ 			// decode the V# here, so the plan and serial ranges above stay as they are.
+ 			size = unbounded_read_limit;
+ 		}
+-		if (prefetch_at_find) {
+-			const auto& resource = program.info.buffers[i];
+-			if (!resource.written && !resource.formatted) {
++		if (const auto& resource = program.info.buffers[i]; !resource.written && !resource.formatted) {
++			if (prefetch_at_find) {
+ 				cache.PrefetchReadBindingHint(address, size);
+ 			}
++			// KYTY_LAZY_FIND_BUFFER (PrepareGraphicsBindings): the buffer is found by the lookup
++			// that needs one (a binding-memo miss); a hit never reads the id.
++			if (m_lazy_find) {
++				prepared.buffer_sources.push_back({address, size, BufferId {}});
++				continue;
++			}
+ 		}
+ 		BufferLookupStats::PartScope find_scope(BufferLookupStats::Part::FindCall);
+ 		prepared.buffer_sources.push_back({address, size, cache.FindBuffer(address, size)});
+@@ -2201,6 +2211,12 @@ void TracePass(TextureCache& cache, const char* kind, std::span<PreparedBindings
+ 	std::printf("%s\n", line.c_str());
+ }
+ 
++// KYTY_REBIND_LEAN (live, default 0; backport from Jetsku/KytyPS5 u59-windows-20261118-int22):
++// hoists per-call work out of RebindBuffers' binding loop: fetches ThreadWriteRangeScratch lazily
++// on written bindings only, replaces per-binding binary_search for uniform views with a 64-bit
++// mask, and checks Config::GraphicsDebugDumpEnabled() once for Vulkan object naming.
++static Live::Switch g_rebind_lean("KYTY_REBIND_LEAN", Live::ParseDefaultOff);
++
+ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	auto* pass = CpGaps::CurrentDrawPassSample();
+@@ -2230,8 +2246,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 		const auto shift = (index % 4u) * 8u;
+ 		prepared.shader_data[dword] |= offset << shift;
+ 	};
+-	auto& write_scratch = ThreadWriteRangeScratch();
+-	bool  write_ranges_evaluated = false;
++	const bool         lean          = g_rebind_lean.On();
++	WriteRangeScratch* write_scratch = lean ? nullptr : &ThreadWriteRangeScratch();
++	bool               write_ranges_evaluated = false;
++	const bool         object_names           = !lean || Config::GraphicsDebugDumpEnabled();
+ 	// All bindings' uploads share one barrier pair (KYTY_UPLOAD_BATCH).
+ 	const BufferCache::UploadBatch upload_batch(m_context.GetBufferCache());
+ 	// KYTY_CP_BINDING_BATCH_PREFETCH: the memo slots of every read binding first, so their cache
+@@ -2251,24 +2269,34 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	CommitStats::StepMark(CommitStats::Step::RbHead);
+ 	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
+ 	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
++	CpDrawHotpath::UniformMask uniform_mask {};
++	if (lean && uniform_binding != nullptr) {
++		uniform_mask.Build(uniform_binding->resources);
++	}
+ 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+ 		uint32_t buffer_offset = 0;
+ 		const std::vector<GuestRange>* written = nullptr;
+ 		// Read-only bindings return nullptr without consulting the write proof.
+ 		if (program.info.buffers[i].written) {
+ 			const auto ranges_start = BufferLookupStats::Now();
++			if (write_scratch == nullptr) {
++				write_scratch = &ThreadWriteRangeScratch();
++			}
+ 			written = ResolveWrittenRanges(m_context, *prepared.runtime, prepared, i,
+-			                               write_ranges_evaluated, write_scratch);
++			                               write_ranges_evaluated, *write_scratch);
+ 			if (ranges_start != 0) {
+ 				BufferLookupStats::AddPart(BufferLookupStats::Part::WriteRanges,
+ 				                           BufferLookupStats::Now() - ranges_start);
+ 			}
+ 		}
+-		const bool uniform_view = uniform_binding != nullptr &&
+-		                          std::ranges::binary_search(uniform_binding->resources, i);
++		const bool uniform_view =
++		    uniform_binding != nullptr &&
++		    (lean ? uniform_mask.Contains(i, uniform_binding->resources)
++		          : std::ranges::binary_search(uniform_binding->resources, i));
+ 		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
+ 		                                               program.info.buffers[i], program.stage, i,
+-		                                               buffer_offset, written, uniform_view));
++		                                               buffer_offset, written, uniform_view,
++		                                               object_names));
+ 		pack_memory_offset(i, buffer_offset);
+ 	}
+ 	CommitStats::StepMark(CommitStats::Step::RbBindings);
+@@ -2501,15 +2529,27 @@ void NoteRebindAfterJoin(const char* kind, const char* name) {
+ 	}
+ }
+ 
++// KYTY_LAZY_FIND_BUFFER (live, default 0; backport from Jetsku/KytyPS5 u59-windows-20261118-int22):
++// for graphics draws without BDA (uses_dma == false), read-only unformatted V# bindings skip the
++// upfront BufferCache::FindBuffer() call in FindBuffers() and let ObtainReadBinding() look up the
++// buffer only on a binding-memo miss. Any buffer join triggered by a lazy FindBuffer advances
++// UnregisterEpoch() and is caught by the RebindAfterJoin check (enabled for lazy-find draws).
++static Live::Switch g_lazy_find_buffer("KYTY_LAZY_FIND_BUFFER", Live::ParseDefaultOff);
++
+ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
+                                              std::span<RenderColorInfo> colors, bool keep_images) {
+ 	bool uses_dma = false;
+ 	bool uses_bvh = false;
+ 	for (auto* stage: stages) {
+-		FindBuffers(*stage);
+ 		uses_dma |= stage->runtime->program->info.uses_dma;
+ 		uses_bvh |= stage->runtime->program->info.uses_bvh;
+ 	}
++	m_lazy_find = !uses_dma && g_lazy_find_buffer.On();
++	for (auto* stage: stages) {
++		FindBuffers(*stage);
++	}
++	m_lazy_find_draw = m_lazy_find;
++	m_lazy_find      = false;
+ 	CommitStats::StepMark(CommitStats::Step::FindBuffers);
+ 	if (uses_dma) {
+ 		const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::PrepareBda);
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 616078d..cc2cca5 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1522,6 +1522,8 @@ private:
+ 	bool          m_run_prev_valid     = false; // m_run.valid when the committed draw began
+ 	bool          m_run_active         = false; // the draw takes the delta path
+ 	uint64_t      m_rebind_epoch       = 0;     // KYTY_REBIND_AFTER_JOIN: UnregisterEpoch at resolution
++	bool          m_lazy_find          = false; // KYTY_LAZY_FIND_BUFFER: FindBuffers leaves read V#s' ids unset
++	bool          m_lazy_find_draw     = false; // KYTY_LAZY_FIND_BUFFER: force RebindAfterJoin check for this draw
+ 	bool          m_run_verify         = false; // verify mode: the draw would have continued
+ 	uint64_t      m_run_key            = 0;     // the committed draw's structure key (the engine)
+ 	uint64_t      m_run_targets_key    = 0;     // and its registers' part (KYTY_DRAW_RUN_TARGETS)
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 3000169..b41a7fb 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -34,6 +34,7 @@
+ #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
+ #include "graphics/host_gpu/renderer/image/textureCommon.h"
+ #include "graphics/host_gpu/renderer/meshIndirect.h"
++#include "graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+ #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+@@ -2357,9 +2358,22 @@ static bool SkipRecurrentTargetsOnly() {
+ }
+ 
+ // Notes the draw's render targets for the rule above (once per image and frame).
++// KYTY_SKIP_TARGETS_MEMO (live, default 0; backport from Jetsku/KytyPS5 u59-windows-20261118-int22):
++// a draw whose targets match the previous noted draw in the same frame skips redundant
++// TextureCache::TryGetImage lookups (each image is noted at most once per frame anyway).
++static Live::Switch g_skip_targets_memo("KYTY_SKIP_TARGETS_MEMO", Live::ParseDefaultOff);
++
+ static void NoteSkipTargets(RenderContext& context, const DrawRenderState& state) {
+ 	auto&      cache = context.GetTextureCache();
+ 	const auto frame = cache.Frame() + 1u; // 0 = never
++	if (g_skip_targets_memo.On()) {
++		// Commit thread only (ExecutePreparedDraw).
++		static CpDrawHotpath::SkipTargetsMemo<ImageId, RENDER_COLOR_ATTACHMENTS_MAX> last {};
++		if (last.MatchOrUpdate(frame, state.color_count, state.depth_info.image_id,
++		                       [&](uint32_t i) { return state.color_info[i].image_id; })) {
++			return;
++		}
++	}
+ 	const auto note  = [&](ImageId id) {
+ 		if (!id) {
+ 			return;
+@@ -4142,7 +4156,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	// buffer): the recorded draw would read and write a buffer nothing uses again, its writes lost
+ 	// while the range stays GPU-owned. Resolve the buffers and the per-draw ranges again while the
+ 	// count moves (at most 4 times).
+-	if (RebindAfterJoinEnabled()) {
++	if (RebindAfterJoinEnabled() || std::exchange(m_lazy_find_draw, false)) {
+ 		auto& cache = m_context.GetBufferCache();
+ 		for (uint32_t pass = 0; pass < 4 && cache.UnregisterEpoch() != m_rebind_epoch; pass++) {
+ 			NoteRebindAfterJoin("draw", draw.Name());
+diff --git a/tests/CpDrawHotpathTests.cpp b/tests/CpDrawHotpathTests.cpp
+new file mode 100644
+index 0000000..19531e1
+--- /dev/null
++++ b/tests/CpDrawHotpathTests.cpp
+@@ -0,0 +1,108 @@
++#include "common/liveSwitch.h"
++#include "graphics/host_gpu/renderer/pipeline/cpDrawHotpath.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++namespace {
++
++using Libs::Graphics::CpDrawHotpath::SkipTargetsMemo;
++using Libs::Graphics::CpDrawHotpath::UniformMask;
++
++void Check(bool cond, const char* what) {
++	if (!cond) {
++		std::fprintf(stderr, "CpDrawHotpathTests FAILED: %s\n", what);
++		std::exit(1);
++	}
++}
++
++void TestUniformMaskExactMatch() {
++	// Empty resources.
++	{
++		UniformMask mask {};
++		const std::vector<uint32_t> empty;
++		mask.Build(empty);
++		Check(!mask.wide && mask.mask == 0, "empty uniform resources");
++		for (uint32_t i = 0; i < 80; ++i) {
++			Check(!mask.Contains(i, empty), "empty contains nothing");
++		}
++	}
++
++	// Narrow resources (< 64).
++	{
++		UniformMask mask {};
++		const std::vector<uint32_t> res {0, 1, 7, 31, 32, 63};
++		mask.Build(res);
++		Check(!mask.wide, "narrow resources do not set wide");
++		for (uint32_t i = 0; i < 128; ++i) {
++			const bool expected = std::ranges::binary_search(res, i);
++			Check(mask.Contains(i, res) == expected, "narrow mask matches binary_search");
++		}
++	}
++
++	// Wide resources (indices >= 64 included).
++	{
++		UniformMask mask {};
++		const std::vector<uint32_t> res {2, 15, 63, 64, 99, 127};
++		mask.Build(res);
++		Check(mask.wide, "wide resources set wide flag");
++		for (uint32_t i = 0; i < 140; ++i) {
++			const bool expected = std::ranges::binary_search(res, i);
++			Check(mask.Contains(i, res) == expected, "wide mask matches binary_search");
++		}
++	}
++}
++
++void TestSkipTargetsMemo() {
++	SkipTargetsMemo<uint32_t, 8> memo {};
++	const std::array<uint32_t, 8> c1 {10, 20, 0, 0, 0, 0, 0, 0};
++	const std::array<uint32_t, 8> c2 {10, 21, 0, 0, 0, 0, 0, 0};
++
++	// First draw in frame 1 misses and populates memo.
++	Check(!memo.MatchOrUpdate(1, 2, 99, [&](uint32_t i) { return c1[i]; }), "first draw misses");
++	// Identical draw in frame 1 hits.
++	Check(memo.MatchOrUpdate(1, 2, 99, [&](uint32_t i) { return c1[i]; }), "identical draw hits");
++	// Different depth misses.
++	Check(!memo.MatchOrUpdate(1, 2, 100, [&](uint32_t i) { return c1[i]; }), "depth change misses");
++	Check(memo.MatchOrUpdate(1, 2, 100, [&](uint32_t i) { return c1[i]; }), "new depth hits");
++	// Different color target misses.
++	Check(!memo.MatchOrUpdate(1, 2, 100, [&](uint32_t i) { return c2[i]; }), "color change misses");
++	// Different color count misses.
++	Check(!memo.MatchOrUpdate(1, 1, 100, [&](uint32_t i) { return c2[i]; }), "count change misses");
++	// Zero colors with depth-only pass works and hits on repeat.
++	Check(!memo.MatchOrUpdate(1, 0, 100, [&](uint32_t i) { return c2[i]; }), "depth-only misses first");
++	Check(memo.MatchOrUpdate(1, 0, 100, [&](uint32_t i) { return c2[i]; }), "depth-only hits repeat");
++	// Advancing frame misses even for identical targets.
++	Check(!memo.MatchOrUpdate(2, 0, 100, [&](uint32_t i) { return c2[i]; }), "next frame misses");
++	Check(memo.MatchOrUpdate(2, 0, 100, [&](uint32_t i) { return c2[i]; }), "next frame hits repeat");
++}
++
++void TestLiveSwitchesDefaultOff() {
++	Live::Switch lazy("KYTY_LAZY_FIND_BUFFER_TEST", Live::ParseDefaultOff);
++	Live::Switch skip("KYTY_SKIP_TARGETS_MEMO_TEST", Live::ParseDefaultOff);
++	Live::Switch lean("KYTY_REBIND_LEAN_TEST", Live::ParseDefaultOff);
++
++	Check(!lazy.On() && !skip.On() && !lean.On(), "all three switches default off");
++	Live::Testing::StageText(
++	    "KYTY_LAZY_FIND_BUFFER_TEST=1\nKYTY_SKIP_TARGETS_MEMO_TEST=1\nKYTY_REBIND_LEAN_TEST=1\n");
++	Live::OnCpFlip();
++	Check(lazy.On() && skip.On() && lean.On(), "all three switches turn on via live file");
++	Live::Testing::StageText(
++	    "KYTY_LAZY_FIND_BUFFER_TEST=0\nKYTY_SKIP_TARGETS_MEMO_TEST=0\nKYTY_REBIND_LEAN_TEST=0\n");
++	Live::OnCpFlip();
++	Check(!lazy.On() && !skip.On() && !lean.On(), "all three switches turn back off");
++}
++
++} // namespace
++
++int main() {
++	TestUniformMaskExactMatch();
++	TestSkipTargetsMemo();
++	TestLiveSwitchesDefaultOff();
++	std::printf("CpDrawHotpathTests: all passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
