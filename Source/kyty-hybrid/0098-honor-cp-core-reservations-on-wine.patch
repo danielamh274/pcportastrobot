@@ -1,0 +1,549 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] Honor CP core reservations on Wine when CPU sets have no effect
+
+GE-Proton can report success when selecting CPU sets and then return an
+empty selection. Use the existing single-group layout to place the CP and
+the other Windows threads in the process. Preserve Win32 affinity
+constraints across layout changes and discover late threads on the normal
+CPU placement monitor. KYTY_WINE_CPU_RESERVE=0 opts out when external
+Linux tools manage thread affinity.
+
+diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
+index 88c5e59..df4658e 100644
+--- a/src/common/cpuPlacement.cpp
++++ b/src/common/cpuPlacement.cpp
+@@ -673,6 +673,15 @@ struct State {
+ 	// The threads placed on reserved cores (their sets are re-applied when the layout changes).
+ 	std::array<HANDLE, static_cast<size_t>(ThreadRole::Count)> threads {};
+ 	bool applied_default = false; // our process default CPU sets are in effect
++	struct WineAffinity {
++		HANDLE   handle   = nullptr;
++		uint64_t original = 0;
++		uint64_t observed = 0; // original or last verified mask written by us
++		bool     owned    = false;
++		bool     yielded  = false;
++	};
++	std::map<DWORD, WineAffinity> wine_threads;
++	uint64_t wine_reserved = 0;
+ 	// The constraint without KYTY_CPU_SETS: the default CPU sets found at startup, replaced by
+ 	// another process's when it replaces ours (KYTY_CPU_RESERVE_REASSERT). Restored when nothing
+ 	// is reserved.
+@@ -751,6 +760,181 @@ void ApplyThreadSets(HANDLE thread, const std::vector<uint32_t>& ids) {
+ #endif
+ 
+ #if defined(_WIN32)
++bool IsWine() {
++	static const bool wine =
++	    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
++	return wine;
++}
++
++bool WineCpuSetsUnavailable(HANDLE thread) {
++	using GetSets = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
++	static const auto get_sets = reinterpret_cast<GetSets>(
++	    GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadSelectedCpuSets"));
++	if (get_sets == nullptr) {
++		return true;
++	}
++	ULONG count = 0;
++	if (get_sets(thread, nullptr, 0, &count) != 0) {
++		return count == 0;
++	}
++	return GetLastError() == ERROR_CALL_NOT_IMPLEMENTED;
++}
++
++bool WineReservationEnabled() {
++	static const bool enabled = [] {
++		const auto* value = EnvValue("KYTY_WINE_CPU_RESERVE");
++		if (!IsWine() || (value != nullptr && std::strcmp(value, "0") == 0)) {
++			return false;
++		}
++		using GetGroupCount = WORD(WINAPI*)();
++		const auto group_count = reinterpret_cast<GetGroupCount>(
++		    GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetActiveProcessorGroupCount"));
++		return group_count != nullptr && group_count() == 1;
++	}();
++	return enabled;
++}
++
++uint64_t WineThreadMask(HANDLE thread) {
++	GROUP_AFFINITY affinity {};
++	return GetThreadGroupAffinity(thread, &affinity) != 0 && affinity.Group == 0
++	           ? static_cast<uint64_t>(affinity.Mask)
++	           : 0;
++}
++
++// Keep open handles so a reused Windows thread ID cannot inherit our ownership record.
++void RefreshWineThreads(State& state, bool discover) {
++	std::erase_if(state.wine_threads, [](const auto& entry) {
++		if (WaitForSingleObject(entry.second.handle, 0) == WAIT_OBJECT_0) {
++			CloseHandle(entry.second.handle);
++			return true;
++		}
++		return false;
++	});
++	if (!discover) {
++		return;
++	}
++	const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
++	if (snapshot == INVALID_HANDLE_VALUE) {
++		return;
++	}
++	const auto pid = GetCurrentProcessId();
++	THREADENTRY32 entry {};
++	entry.dwSize = sizeof(entry);
++	for (BOOL more = Thread32First(snapshot, &entry); more != 0; more = Thread32Next(snapshot, &entry)) {
++		if (entry.th32OwnerProcessID != pid || state.wine_threads.contains(entry.th32ThreadID)) {
++			continue;
++		}
++		const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION |
++		                                     SYNCHRONIZE, FALSE, entry.th32ThreadID);
++		if (thread == nullptr) {
++			continue;
++		}
++		if (GetProcessIdOfThread(thread) != pid) {
++			CloseHandle(thread);
++			continue;
++		}
++		const auto original = WineThreadMask(thread);
++		if (original == 0 || (original & state.affinity) != original) {
++			CloseHandle(thread);
++			continue;
++		}
++		state.wine_threads.emplace(entry.th32ThreadID,
++		                           State::WineAffinity {thread, original, original});
++	}
++	CloseHandle(snapshot);
++}
++
++// Return the observed affinity. A foreign edit relinquishes ownership, so later layout changes
++// and restoration cannot overwrite it. When selected is zero, restore the original affinity.
++uint64_t ApplyWineThreadMask(State::WineAffinity& thread, uint64_t process, uint64_t selected) {
++	const auto current = WineThreadMask(thread.handle);
++	if (current == 0 || thread.yielded || (selected == 0 && !thread.owned)) {
++		return current;
++	}
++	if (current != thread.observed) {
++		thread.owned = false;
++		thread.yielded = true;
++		return current;
++	}
++	const auto target = WineAffinityMask(thread.original, process, selected);
++	if (target == current) {
++		thread.owned = current != (thread.original & process);
++		return current;
++	}
++	if (target == 0 || SetThreadAffinityMask(thread.handle, static_cast<DWORD_PTR>(target)) == 0) {
++		return current;
++	}
++	const auto applied = WineThreadMask(thread.handle);
++	if (applied != target) {
++		thread.owned = false;
++		thread.yielded = true;
++		return applied;
++	}
++	thread.observed = applied;
++	thread.owned = applied != (thread.original & process);
++	return applied;
++}
++
++// State mutex held. Install role masks before excluding their cores from the rest of the process.
++// Toolhelp sees Windows threads. Do not infer ownership from a native child's inherited mask or
++// name: Wine already resets a Windows child's affinity from the process in its thread startup.
++void ApplyWineReservationLocked(State& state) {
++	if (!WineReservationEnabled()) {
++		return;
++	}
++	const auto cp = state.threads[static_cast<size_t>(ThreadRole::Cp)];
++	const bool enabled = cp != nullptr && WaitForSingleObject(cp, 0) == WAIT_TIMEOUT &&
++	                     state.layout.reserved && !state.layout.vcache &&
++	                     WineCpuSetsUnavailable(cp) && ProcessDefaultCpuSets().empty();
++	if (!enabled && state.wine_threads.empty()) {
++		return;
++	}
++	RefreshWineThreads(state, enabled);
++	const auto recorder = state.threads[static_cast<size_t>(ThreadRole::Recorder)];
++	const auto cp_id = cp != nullptr ? GetThreadId(cp) : 0;
++	const auto recorder_id = recorder != nullptr ? GetThreadId(recorder) : 0;
++	const auto place_role = [&](DWORD tid, uint64_t selected) -> uint64_t {
++		if (const auto it = state.wine_threads.find(tid); it != state.wine_threads.end()) {
++			const auto mask = ApplyWineThreadMask(it->second, state.affinity, selected);
++			if (mask != 0 && (mask & selected) == mask) {
++				return selected;
++			}
++		}
++		return 0;
++	};
++	const auto cp_core = place_role(cp_id, enabled ? state.layout.cp_mask : 0);
++	const auto recorder_core = cp_core != 0 && state.layout.recorder_mask != 0
++	                               ? place_role(recorder_id, state.layout.recorder_mask)
++	                               : 0;
++	const auto reserved = cp_core | recorder_core;
++	const auto allowed = reserved != 0
++	                         ? state.layout.cp_mask | state.layout.recorder_mask | state.layout.general_mask
++	                         : state.affinity;
++	const auto general = reserved != 0 ? allowed & ~reserved : 0;
++	for (auto& [tid, thread]: state.wine_threads) {
++		if (tid != cp_id && (tid != recorder_id || recorder_core == 0)) {
++			(void)ApplyWineThreadMask(thread, state.affinity, general);
++		}
++	}
++	if (!enabled) {
++		std::erase_if(state.wine_threads, [](const auto& entry) {
++			if (entry.second.owned) {
++				return false;
++			}
++			CloseHandle(entry.second.handle);
++			return true;
++		});
++	}
++	if (state.wine_reserved != reserved) {
++		const auto logged_general = reserved != 0 ? general : state.affinity;
++		std::printf("Kyty CPU placement (Wine): CP core %s, recorder core %s, "
++		            "other Windows threads on %s where allowed\n",
++		            MaskText(cp_core).c_str(), MaskText(recorder_core).c_str(), MaskText(logged_general).c_str());
++		std::fflush(stdout);
++		state.wine_reserved = reserved;
++	}
++}
++
+ // The logical processors (group 0) of CPU set ids, by the last CPU set table read.
+ uint64_t LogicalMaskOfIds(const State& state, const std::vector<ULONG>& ids) {
+ 	uint64_t mask = 0;
+@@ -964,6 +1148,7 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
+ 		ApplyThreadSets(thread.handle, guest_ids);
+ 	}
+ 	state.vcache_applied = state.layout.vcache;
++	ApplyWineReservationLocked(state);
+ #else
+ 	state.layout.reserved = false;
+ 	state.layout.vcache   = false;
+@@ -1091,6 +1276,7 @@ void MaintainCpuPlacement() {
+ 		return;
+ 	}
+ 	if (!ReassertEnabled() || !state.applied_default) {
++		ApplyWineReservationLocked(state);
+ 		return;
+ 	}
+ 	// KYTY_CPU_RESERVE_REASSERT: another process replaced the default CPU sets applied here (Process
+@@ -1098,6 +1284,7 @@ void MaintainCpuPlacement() {
+ 	// its sets become the constraint, then the layout is applied again.
+ 	auto current = ProcessDefaultCpuSets();
+ 	if (current == state.applied) {
++		ApplyWineReservationLocked(state);
+ 		return;
+ 	}
+ 	const auto count    = g_reasserts.fetch_add(1, std::memory_order_relaxed) + 1u;
+@@ -1143,6 +1330,7 @@ void PlaceCurrentThread(ThreadRole role) {
+ 	if (state.layout.reserved) {
+ 		ApplyThreadSets(GetCurrentThread(),
+ 		                role == ThreadRole::Cp ? state.layout.cp_ids : state.layout.recorder_ids);
++		ApplyWineReservationLocked(state);
+ 	}
+ #else
+ 	(void)role;
+@@ -1237,7 +1425,12 @@ AffinityScan ScanThreadAffinities(bool repin) {
+ 	AffinityScan scan;
+ #if defined(_WIN32)
+ 	InitCpuPlacement();
+-	const auto layout       = CurrentCpuLayout();
++	auto& state = GetState();
++	std::unique_lock placement_lock(state.mutex, std::defer_lock);
++	if (repin && WineReservationEnabled()) {
++		placement_lock.lock();
++	}
++	const auto layout       = placement_lock.owns_lock() ? state.layout : CurrentCpuLayout();
+ 	DWORD_PTR  process_mask = 0;
+ 	DWORD_PTR  system_mask  = 0;
+ 	if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) == 0) {
+@@ -1248,7 +1441,16 @@ AffinityScan ScanThreadAffinities(bool repin) {
+ 	if (snapshot == INVALID_HANDLE_VALUE) {
+ 		return scan;
+ 	}
+-	auto&           state = GetState();
++	const bool wine_reservation = placement_lock.owns_lock() && state.wine_reserved != 0;
++	const auto role_id = [&](ThreadRole role) -> DWORD {
++		if (!wine_reservation) {
++			return 0;
++		}
++		const auto thread = state.threads[static_cast<size_t>(role)];
++		return thread != nullptr ? GetThreadId(thread) : 0;
++	};
++	const auto cp_id = role_id(ThreadRole::Cp);
++	const auto recorder_id = role_id(ThreadRole::Recorder);
+ 	std::lock_guard lock(state.scan_mutex);
+ 	const auto      pid = GetCurrentProcessId();
+ 	THREADENTRY32   entry {};
+@@ -1259,12 +1461,17 @@ AffinityScan ScanThreadAffinities(bool repin) {
+ 			continue;
+ 		}
+ 		scan.threads++;
+-		const DWORD access =
+-		    THREAD_QUERY_LIMITED_INFORMATION | (repin ? THREAD_SET_LIMITED_INFORMATION : 0u);
++		const DWORD set_access =
++		    wine_reservation ? THREAD_SET_INFORMATION : THREAD_SET_LIMITED_INFORMATION;
++		const DWORD access = THREAD_QUERY_LIMITED_INFORMATION | (repin ? set_access : 0u);
+ 		HANDLE thread = OpenThread(access, FALSE, entry.th32ThreadID);
+ 		if (thread == nullptr) {
+ 			continue;
+ 		}
++		if (wine_reservation && GetProcessIdOfThread(thread) != pid) {
++			CloseHandle(thread);
++			continue;
++		}
+ 		GROUP_AFFINITY affinity {};
+ 		const auto     mask = GetThreadGroupAffinity(thread, &affinity) != 0 && affinity.Group == 0
+ 		                          ? static_cast<uint64_t>(affinity.Mask)
+@@ -1288,10 +1495,23 @@ AffinityScan ScanThreadAffinities(bool repin) {
+ 				}
+ 			}
+ 			uint64_t repinned_to = 0;
+-			if (reserved && repin) {
+-				const auto target = GeneralPoolAffinity(mask, layout) & process;
++			if (reserved && repin && tid != cp_id && tid != recorder_id) {
++				State::WineAffinity* tracked = nullptr;
++				if (wine_reservation) {
++					const auto it = state.wine_threads.find(tid);
++					if (it != state.wine_threads.end()) {
++						tracked = &it->second;
++					}
++				}
++				const bool owned = tracked != nullptr && tracked->owned && tracked->observed == mask;
++				const auto target = owned ? 0 : GeneralPoolAffinity(mask, layout) & process;
+ 				if (target != 0 &&
+ 				    SetThreadAffinityMask(thread, static_cast<DWORD_PTR>(target)) != 0) {
++					if (tracked != nullptr) {
++						// Explicit repinning is a user-directed hard affinity, not a lease.
++						tracked->owned = false;
++						tracked->yielded = true;
++					}
+ 					scan.repinned++;
+ 					repinned_to = target;
+ 					Profiler::CountFrameEvent(Profiler::FrameEvent::CpuPlacementRepinned);
+diff --git a/src/common/cpuPlacement.h b/src/common/cpuPlacement.h
+index 446239a..21b1bba 100644
+--- a/src/common/cpuPlacement.h
++++ b/src/common/cpuPlacement.h
+@@ -19,6 +19,13 @@
+ // CP recorder, and driver threads alike.
+ // cp+recorder: the CP recorder thread (KYTY_CP_RECORDER=1) gets a second core the same way.
+ //
++// In a single processor group on Wine with unavailable CPU sets, Kyty uses thread affinity
++// for the reserved roles and the other Windows threads in this process. Existing hard masks
++// are intersected only when the intersection is nonempty, and Win32 affinity changes take
++// precedence. Active V-cache thread policies use the native CPU-set path. Wine's Win32 affinity
++// query cannot see Linux per-thread affinity edits made after launch; disable this fallback with
++// KYTY_WINE_CPU_RESERVE=0 if a separate host tool manages the process's thread affinities.
++//
+ // Details:
+ // - The allowed processors are read at runtime: the process affinity mask (Process Lasso pins
+ //   Astro Bot to 0-15, the V-cache CCD) and any process default CPU sets.
+@@ -29,8 +36,8 @@
+ // - Reservation is skipped (and logged) when fewer than 6 logical processors would remain.
+ // - A monitor thread re-applies the layout when the process affinity changes (Process Lasso sets it
+ //   after the process has started), checking once a second.
+-// - CPU sets never override a hard thread affinity (SetThreadAffinityMask). Kyty sets none: guest
+-//   pthread affinities are only stored. The monitor scans the process's threads every 5 s for one
++// - CPU sets never override a hard thread affinity (SetThreadAffinityMask). Guest pthread
++//   affinities are only stored. The monitor scans the process's threads every 5 s for one
+ //   anyway (drivers, overlays): a hard affinity that meets the general processors is already
+ //   narrowed to them by the CPU sets; one confined to the reserved cores runs there regardless.
+ //   KYTY_CPU_RESERVE_REPIN=1 moves such threads to the general processors (default: counted and
+@@ -143,6 +150,15 @@ struct VCacheDecision {
+ 
+ inline constexpr uint32_t kMinGeneralProcessors = 6;
+ 
++// Apply a selection within the original and process masks. An empty intersection leaves the
++// thread on its original allowed CPUs, as an incompatible hard affinity takes precedence.
++[[nodiscard]] constexpr uint64_t WineAffinityMask(uint64_t original, uint64_t process,
++                                                  uint64_t selected) {
++	const auto allowed = original & process;
++	const auto intersection = allowed & selected;
++	return intersection != 0 ? intersection : allowed;
++}
++
+ // Pure (tested): the reserved cores for `sets` (only group 0 is considered). The cache holding most
+ // allowed processors is used; ties go to the cache with processors in `preferred_mask` (the V-cache
+ // CCD), then to the lower index.
+diff --git a/tests/CpuPlacementTests.cpp b/tests/CpuPlacementTests.cpp
+index 6ddcea3..70f8411 100644
+--- a/tests/CpuPlacementTests.cpp
++++ b/tests/CpuPlacementTests.cpp
+@@ -389,6 +389,15 @@ void TestAffinityAndModes() {
+ 	Check(Common::GeneralPoolAffinity(0x14, layout) == 0x14,
+ 	      "a hard affinity that meets the general processors is kept");
+ 	Check(Common::GeneralPoolAffinity(0x4, CpuLayout {}) == 0x4, "nothing reserved: kept");
++	Check(Common::WineAffinityMask(0xFF, 0xFF, 0xC) == 0xC, "Wine CP receives its core");
++	Check(Common::WineAffinityMask(0x14, 0xFF, 0xF3) == 0x10,
++	      "Wine general placement narrows a restricted thread");
++	Check(Common::WineAffinityMask(0x4, 0xFF, 0xF3) == 0x4,
++	      "Wine general placement preserves a disjoint hard mask");
++	Check(Common::WineAffinityMask(0xF0, 0x7F, 0) == 0x70,
++	      "Wine releases placement within a changed process mask");
++	Check(Common::WineAffinityMask(0x80, 0x7F, 0xC) == 0,
++	      "Wine does not widen a thread mask outside the process mask");
+ 	bool valid = false;
+ 	Check(Common::ParseCpuReserveMode("cp", &valid) == CpuReserveMode::Cp && valid, "mode cp");
+ 	Check(Common::ParseCpuReserveMode("1", &valid) == CpuReserveMode::Cp && valid, "mode 1");
+@@ -445,6 +454,133 @@ uint64_t ProcessMask() {
+ 	return process;
+ }
+ 
++bool WineWithoutThreadCpuSets() {
++	if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") == nullptr) {
++		return false;
++	}
++	using GetSets = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
++	const auto get_sets = reinterpret_cast<GetSets>(
++	    GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadSelectedCpuSets"));
++	ULONG count = 0;
++	return get_sets == nullptr ||
++	       (get_sets(GetCurrentThread(), nullptr, 0, &count) == 0 &&
++	        GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
++}
++
++struct ParkedThread {
++	explicit ParkedThread(Common::ThreadRole role = Common::ThreadRole::Host)
++	    : thread([this, role] {
++		    if (role == Common::ThreadRole::Cp || role == Common::ThreadRole::Recorder) {
++			    Common::PlaceCurrentThread(role);
++		    }
++		    ready.store(true);
++		    ready.notify_one();
++		    phase.wait(0);
++		    if (phase.load() == 1) {
++			    sampled = RunAndRecord(50);
++			    phase.store(2);
++			    phase.notify_one();
++			    phase.wait(2);
++		    }
++	    }) {
++		ready.wait(false);
++	}
++
++	~ParkedThread() { Stop(); }
++
++	void Stop() {
++		if (thread.joinable()) {
++			phase.store(3);
++			phase.notify_one();
++			thread.join();
++		}
++	}
++
++	uint64_t Sample() {
++		phase.store(1);
++		phase.notify_one();
++		phase.wait(1);
++		return sampled;
++	}
++
++	uint64_t Mask() {
++		GROUP_AFFINITY mask {};
++		Check(GetThreadGroupAffinity(thread.native_handle(), &mask) != 0 && mask.Group == 0,
++		      "Wine fixture thread affinity");
++		return mask.Mask;
++	}
++
++	void SetMask(uint64_t mask) {
++		Check(SetThreadAffinityMask(thread.native_handle(), static_cast<DWORD_PTR>(mask)) != 0,
++		      "Wine fixture set hard affinity");
++	}
++
++	std::atomic<bool> ready {false};
++	std::atomic<int> phase {0};
++	uint64_t sampled = 0;
++	std::thread thread;
++};
++
++void TestWineLive(CpuReserveMode mode) {
++	// Wine discovers threads through Toolhelp, so test after an explicit sweep. The native
++	// Windows fixture still asserts inherited CPU-set placement without a sweep.
++	ParkedThread early;
++	const auto original = ProcessMask();
++	Common::InitCpuPlacement();
++	const auto layout = Common::CurrentCpuLayout();
++	if (!layout.reserved || GetActiveProcessorGroupCount() != 1) {
++		std::puts("CpuPlacementTests: Wine live skipped (single group and a reserved core required)");
++		return;
++	}
++
++	const auto cp_bit = uint64_t {1} << std::countr_zero(layout.cp_mask);
++	const auto general_bit = uint64_t {1} << std::countr_zero(layout.general_mask);
++	const auto other_general_bit = uint64_t {1}
++	                               << std::countr_zero(layout.general_mask & ~general_bit);
++	ParkedThread mixed;
++	mixed.SetMask(cp_bit | general_bit);
++	ParkedThread confined;
++	confined.SetMask(cp_bit);
++	ParkedThread edited;
++	ParkedThread cp(Common::ThreadRole::Cp);
++	ParkedThread recorder(Common::ThreadRole::Recorder);
++	ParkedThread late;
++
++	Common::MaintainCpuPlacement();
++	const auto recorder_mask = mode == CpuReserveMode::CpRecorder
++	                               ? layout.recorder_mask
++	                               : layout.general_mask;
++	Check(cp.Mask() == layout.cp_mask, "Wine CP mask after sweep");
++	Check(recorder.Mask() == recorder_mask, "Wine recorder mask after sweep");
++	Check(early.Mask() == layout.general_mask && late.Mask() == layout.general_mask,
++	      "Wine sweep discovered both early and late Windows threads");
++	Check(mixed.Mask() == general_bit, "Wine narrowed a mixed hard mask");
++	Check(confined.Mask() == cp_bit, "Wine preserved a disjoint hard mask");
++	const auto cp_seen = cp.Sample();
++	const auto late_seen = late.Sample();
++	Check(cp_seen != 0 && (cp_seen & ~layout.cp_mask) == 0, "Wine CP ran off core after sweep");
++	Check(late_seen != 0 && (late_seen & ~layout.general_mask) == 0,
++	      "Wine late thread ran outside the general pool after sweep");
++
++	edited.SetMask(other_general_bit);
++	Common::MaintainCpuPlacement();
++	Check(edited.Mask() == other_general_bit, "Wine respected a subsequent external edit");
++	const auto repin = Common::ScanThreadAffinities(true);
++	Check(repin.repinned >= 1 && confined.Mask() == layout.general_mask,
++	      "Wine explicit repin moved a disjoint hard affinity");
++	Check(cp.Mask() == layout.cp_mask && recorder.Mask() == recorder_mask,
++	      "Wine explicit repin preserved the reserved roles");
++
++	cp.Stop();
++	Common::MaintainCpuPlacement();
++	Check(early.Mask() == original && late.Mask() == original && recorder.Mask() == original,
++	      "Wine restored owned masks after the CP exited");
++	Check(mixed.Mask() == (cp_bit | general_bit), "Wine restored a narrowed hard mask");
++	Check(edited.Mask() == other_general_bit && confined.Mask() == layout.general_mask,
++	      "Wine did not restore externally edited or explicitly repinned masks");
++	std::puts("CpuPlacementTests: Wine live placement ok");
++}
++
+ // One busy thread per logical processor, recording where each ran.
+ struct Load {
+ 	explicit Load(uint64_t& seen): seen(seen) {
+@@ -1215,6 +1351,10 @@ int main(int argc, char** argv) {
+ 	if (argc >= 3 && std::strcmp(argv[1], "--vcache") == 0) {
+ 		Profiler::Detail::g_event_sink.store(Profiler::Detail::CounterSink::Thread);
+ 		TestVCache();
++		if (WineWithoutThreadCpuSets() && std::strcmp(argv[2], "pending") != 0) {
++			std::puts("CpuPlacementTests: V-cache live skipped (Wine soft CPU sets unavailable)");
++			return 0;
++		}
+ 		return TestVCacheLive(argv[2]);
+ 	}
+ 	if (argc >= 2 && std::strcmp(argv[1], "--bench") == 0) {
+@@ -1243,7 +1383,14 @@ int main(int argc, char** argv) {
+ 	TestAffinityAndModes();
+ 	Check(Common::GetCpuReserveMode() == mode, "KYTY_CPU_RESERVE");
+ #if defined(_WIN32)
+-	TestLive(mode);
++	if (WineWithoutThreadCpuSets()) {
++		SetEnv("KYTY_WINE_CPU_RESERVE", "1");
++		SetEnv("KYTY_CPU_RESERVE_REASSERT", "");
++		SetEnv("KYTY_CPU_RESERVE_REPIN", "");
++		TestWineLive(mode);
++	} else {
++		TestLive(mode);
++	}
+ #else
+ 	std::puts("CpuPlacementTests: live placement skipped (Windows only)");
+ #endif
