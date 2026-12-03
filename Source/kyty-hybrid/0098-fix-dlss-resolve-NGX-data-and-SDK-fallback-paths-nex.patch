@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 04:31:36 -0300
+Subject: [PATCH] fix(dlss): resolve NGX data and SDK fallback paths next to
+ the game
+
+Replace hardcoded E:\\AstroHybrid-Work fallback paths in dlss.cpp and frameGen.cpp and the CWD fallback in fsr.inc with the directory holding kyty_gpu.dll (GetModuleFileNameW), defaulting NGX application data to <module_dir>\\ngx-data (overridable via ASTROHYBRID_NGX_DATA_PATH). Read ASTROHYBRID_DLSS_PATH / ASTROHYBRID_FSR_PATH via _wgetenv and LoadLibraryExW so non-ASCII Windows installation paths are preserved.
+---
+ CMakeLists.txt                                |   5 +
+ src/graphics/host_gpu/renderer/dlss.cpp       |  16 ++-
+ src/graphics/host_gpu/renderer/dlss.h         |   4 +-
+ src/graphics/host_gpu/renderer/frameGen.cpp   |  18 +--
+ src/graphics/host_gpu/renderer/fsr.inc        |  20 ++-
+ .../host_gpu/renderer/upscalerPaths.h         | 121 ++++++++++++++++++
+ tests/UpscalerPathsTests.cpp                  |  75 +++++++++++
+ 7 files changed, 233 insertions(+), 26 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/upscalerPaths.h
+ create mode 100644 tests/UpscalerPathsTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..f7cfe0e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1091,6 +1091,10 @@ add_executable(occlusion_query_state_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/O
+ target_include_directories(occlusion_query_state_tests PRIVATE ${inc_headers})
+ add_test(NAME occlusion_query_state COMMAND $<TARGET_FILE:occlusion_query_state_tests>)
+ 
++add_executable(upscaler_paths_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UpscalerPathsTests.cpp")
++target_include_directories(upscaler_paths_tests PRIVATE ${inc_headers})
++add_test(NAME upscaler_paths COMMAND $<TARGET_FILE:upscaler_paths_tests>)
++
+ # Pure helpers of the texture/descriptor binding path; no Vulkan device is created.
+ add_executable(binding_path_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/BindingPathTests.cpp"
+@@ -2469,6 +2473,7 @@ if(BUILD_TESTING)
+ 		lod_stats_report_tests
+ 		occlusion_pairs_tests
+ 		occlusion_query_state_tests
++		upscaler_paths_tests
+ 		game_patch_filter_tests
+ 		u59_preset_tests
+ 		lru_cache_tests
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index a798a5c..d491912 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/dlss.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/upscalerPaths.h"
+ #include "graphics/host_gpu/renderer/xess.h"
+ 
+ #include "graphics/host_gpu/renderer/cache/textureCache.h"
+@@ -584,17 +585,22 @@ bool RenderExecutor::TryDlssUpscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	auto& graphics = m_context.GetGraphics();
+ 	if (!s.init_tried) {
+ 		s.init_tried = true;
+-		const char*  path_value = std::getenv("ASTROHYBRID_DLSS_PATH");
+-		std::wstring path       = path_value != nullptr
+-		                              ? std::wstring(path_value, path_value + std::strlen(path_value))
+-		                              : std::wstring(L"E:\\AstroHybrid-Work\\sdk\\streamline-v2.14.16\\bin\\x64");
++		// ASTROHYBRID_DLSS_PATH: folder holding nvngx_dlss.dll (default: this module's folder).
++		// ASTROHYBRID_NGX_DATA_PATH: NGX logs/data folder (default: <module folder>\ngx-data).
++		const std::wstring module_dir =
++		    UpscalerPaths::ModuleDirectoryW(reinterpret_cast<const void*>(&Dlss::Requested));
++		const std::wstring path = UpscalerPaths::ResolveSdkDirectoryW(
++		    UpscalerPaths::WideEnv(L"ASTROHYBRID_DLSS_PATH"), module_dir);
++		const std::wstring data_path = UpscalerPaths::ResolveNgxDataDirectoryW(
++		    UpscalerPaths::WideEnv(L"ASTROHYBRID_NGX_DATA_PATH"), module_dir);
++		CreateDirectoryW(data_path.c_str(), nullptr);
+ 		const wchar_t*              paths[] = {path.c_str()};
+ 		NVSDK_NGX_FeatureCommonInfo info {};
+ 		info.PathListInfo.Path   = paths;
+ 		info.PathListInfo.Length = 1;
+ 		const auto result = NVSDK_NGX_VULKAN_Init_with_ProjectID(
+ 		    "8e5a33f4-7e0f-4c5b-9a5c-1c2e7d4b3a10", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
+-		    L"E:\\AstroHybrid-Work\\ngx-data", static_cast<VkInstance>(graphics.instance),
++		    data_path.c_str(), static_cast<VkInstance>(graphics.instance),
+ 		    static_cast<VkPhysicalDevice>(graphics.physical_device),
+ 		    static_cast<VkDevice>(graphics.device), VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
+ 		    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr, &info);
+diff --git a/src/graphics/host_gpu/renderer/dlss.h b/src/graphics/host_gpu/renderer/dlss.h
+index b8606f6..15297c9 100644
+--- a/src/graphics/host_gpu/renderer/dlss.h
++++ b/src/graphics/host_gpu/renderer/dlss.h
+@@ -29,7 +29,9 @@
+ // device creation fails with the extension (ASTROHYBRID_DLSS_PROBE=1 reports it).
+ // Options: ASTROHYBRID_DLSS_QUALITY=quality|balanced|performance|dlaa (the DLSS preset family;
+ // default quality); ASTROHYBRID_DLSS_JITTER_SIGN=1|-1 (default 1); ASTROHYBRID_DLSS_DEPTH_INVERTED=1|0
+-// (default 0: the game's projection maps the near plane to depth 0); ASTROHYBRID_DLSS_PATH: the folder holding nvngx_dlss.dll.
++// (default 0: the game's projection maps the near plane to depth 0); ASTROHYBRID_DLSS_PATH: the folder
++// holding nvngx_dlss.dll (default: the folder containing this module); ASTROHYBRID_NGX_DATA_PATH:
++// NGX logs/data folder (default: <module folder>\ngx-data).
+ // One "DLSS 10s:" console line every 10 s with evaluations and fallbacks by reason.
+ namespace Libs::Graphics::Dlss {
+ 
+diff --git a/src/graphics/host_gpu/renderer/frameGen.cpp b/src/graphics/host_gpu/renderer/frameGen.cpp
+index 1d0db8c..c71d961 100644
+--- a/src/graphics/host_gpu/renderer/frameGen.cpp
++++ b/src/graphics/host_gpu/renderer/frameGen.cpp
+@@ -1,6 +1,7 @@
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ 
+ #include "graphics/host_gpu/renderer/fsr.h"
++#include "graphics/host_gpu/renderer/upscalerPaths.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -279,14 +280,16 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 	if (!StreamlineRequested()) {
+ 		return nullptr;
+ 	}
+-	auto&        s          = Get();
+-	const char*  path_value = std::getenv("ASTROHYBRID_DLSS_PATH");
+-	std::string  dir        = path_value != nullptr ? path_value
+-	                                                : "E:\\AstroHybrid-Work\\sdk\\streamline-v2.14.16\\bin\\x64";
+-	const auto   dll        = dir + "\\sl.interposer.dll";
+-	s.api.module            = LoadLibraryA(dll.c_str());
++	auto&              s          = Get();
++	// ASTROHYBRID_DLSS_PATH: folder holding sl.interposer.dll and its plugins (default: this module's folder).
++	const std::wstring module_dir =
++	    UpscalerPaths::ModuleDirectoryW(reinterpret_cast<const void*>(&LoaderBeforeInstance));
++	static std::wstring wide = UpscalerPaths::ResolveSdkDirectoryW(
++	    UpscalerPaths::WideEnv(L"ASTROHYBRID_DLSS_PATH"), module_dir);
++	const std::wstring  dll  = UpscalerPaths::JoinPathW(wide, L"sl.interposer.dll");
++	s.api.module             = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+ 	if (s.api.module == nullptr) {
+-		std::printf("DLSS-G: cannot load %s (%lu)\n", dll.c_str(), GetLastError());
++		std::printf("DLSS-G: cannot load %ls (%lu)\n", dll.c_str(), GetLastError());
+ 		return nullptr;
+ 	}
+ 	const auto symbol = [&](const char* name) { return reinterpret_cast<void*>(GetProcAddress(s.api.module, name)); };
+@@ -301,7 +304,6 @@ PFN_vkGetInstanceProcAddr LoaderBeforeInstance() {
+ 		std::printf("DLSS-G: sl.interposer.dll lacks an entry point\n");
+ 		return nullptr;
+ 	}
+-	static std::wstring          wide(dir.begin(), dir.end());
+ 	static const wchar_t*        paths[] = {wide.c_str()};
+ 	static const sl::Feature     features[] = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+ 	sl::Preferences              prefs {};
+diff --git a/src/graphics/host_gpu/renderer/fsr.inc b/src/graphics/host_gpu/renderer/fsr.inc
+index 463e8e7..51323bc 100644
+--- a/src/graphics/host_gpu/renderer/fsr.inc
++++ b/src/graphics/host_gpu/renderer/fsr.inc
+@@ -115,19 +115,15 @@ void FfxMessage(uint32_t type, const wchar_t* message) {
+ 
+ // The versions the runtime offers for this device, newest first, filtered by ASTROHYBRID_FSR_VERSION.
+ bool FsrLoad(FsrState& s, GraphicContext& graphics) {
+-	const char*  path_value = std::getenv("ASTROHYBRID_FSR_PATH");
+-	std::string  dir        = path_value != nullptr ? path_value : "";
+-	std::string  file       = dir.empty() ? "amd_fidelityfx_loader_vk.dll" : dir + "\\amd_fidelityfx_loader_vk.dll";
+-	if (!dir.empty()) {
+-		// The loader finds amd_fidelityfx_upscaler_vk.dll next to itself or on the DLL search path.
+-		SetDllDirectoryA(dir.c_str());
+-	}
+-	s.module = LoadLibraryExA(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+-	if (!dir.empty()) {
+-		SetDllDirectoryA(nullptr);
+-	}
++	// ASTROHYBRID_FSR_PATH: folder holding amd_fidelityfx_loader_vk.dll (default: this module's folder).
++	const std::wstring module_dir =
++	    UpscalerPaths::ModuleDirectoryW(reinterpret_cast<const void*>(&Fsr::Requested));
++	const std::wstring dir = UpscalerPaths::ResolveSdkDirectoryW(
++	    UpscalerPaths::WideEnv(L"ASTROHYBRID_FSR_PATH"), module_dir);
++	const std::wstring file = UpscalerPaths::JoinPathW(dir, L"amd_fidelityfx_loader_vk.dll");
++	s.module                = LoadLibraryExW(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+ 	if (s.module == nullptr) {
+-		std::printf("FSR: %s could not be loaded (error %lu)\n", file.c_str(), GetLastError());
++		std::printf("FSR: %ls could not be loaded (error %lu)\n", file.c_str(), GetLastError());
+ 		std::fflush(stdout);
+ 		return false;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/upscalerPaths.h b/src/graphics/host_gpu/renderer/upscalerPaths.h
+new file mode 100644
+index 0000000..5fb38bc
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/upscalerPaths.h
+@@ -0,0 +1,121 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERPATHS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERPATHS_H_
++
++#include <cstdlib>
++#include <string>
++#include <string_view>
++
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#endif
++
++namespace Libs::Graphics::UpscalerPaths {
++
++[[nodiscard]] inline bool IsSeparatorW(wchar_t c) noexcept {
++	return c == L'\\' || c == L'/';
++}
++
++// Strips trailing path separators while preserving a drive root ("C:\") or UNC/root slash ("\").
++[[nodiscard]] inline std::wstring TrimTrailingSeparatorsW(std::wstring_view path) {
++	while (path.size() > 1 && IsSeparatorW(path.back())) {
++		if (path.size() == 3 && path[1] == L':') {
++			break;
++		}
++		path.remove_suffix(1);
++	}
++	return std::wstring(path);
++}
++
++// Parent folder of a module or file path; "." when the path has no directory component.
++[[nodiscard]] inline std::wstring ParentDirectoryW(std::wstring_view path) {
++	const auto trimmed = TrimTrailingSeparatorsW(path);
++	const auto slash   = trimmed.find_last_of(L"\\/");
++	if (slash == std::wstring::npos) {
++		return L".";
++	}
++	if (slash == 0) {
++		return std::wstring(1, trimmed[0]);
++	}
++	if (slash == 2 && trimmed[1] == L':') {
++		return trimmed.substr(0, 3);
++	}
++	return trimmed.substr(0, slash);
++}
++
++// Joins a directory and a relative child name without introducing duplicate backslashes.
++[[nodiscard]] inline std::wstring JoinPathW(std::wstring_view dir, std::wstring_view child) {
++	if (dir.empty()) {
++		return std::wstring(child);
++	}
++	std::wstring result(dir);
++	if (!IsSeparatorW(result.back())) {
++		result.push_back(L'\\');
++	}
++	while (!child.empty() && IsSeparatorW(child.front())) {
++		child.remove_prefix(1);
++	}
++	result.append(child);
++	return result;
++}
++
++// Resolves an upscaler/Streamline SDK directory: uses the explicit env override when non-empty,
++// otherwise falls back to the directory containing this module (never a hardcoded build path).
++[[nodiscard]] inline std::wstring ResolveSdkDirectoryW(const wchar_t*    env_value,
++                                                       std::wstring_view module_dir) {
++	if (env_value != nullptr && env_value[0] != L'\0') {
++		return TrimTrailingSeparatorsW(env_value);
++	}
++	return module_dir.empty() ? std::wstring(L".") : TrimTrailingSeparatorsW(module_dir);
++}
++
++// Resolves NGX's application data/log directory: optional ASTROHYBRID_NGX_DATA_PATH override,
++// otherwise <module_dir>\ngx-data next to the runtime DLL.
++[[nodiscard]] inline std::wstring ResolveNgxDataDirectoryW(const wchar_t*    env_value,
++                                                           std::wstring_view module_dir) {
++	if (env_value != nullptr && env_value[0] != L'\0') {
++		return TrimTrailingSeparatorsW(env_value);
++	}
++	const auto base = module_dir.empty() ? std::wstring(L".") : TrimTrailingSeparatorsW(module_dir);
++	return JoinPathW(base, L"ngx-data");
++}
++
++#if defined(_WIN32)
++[[nodiscard]] inline const wchar_t* WideEnv(const wchar_t* name) noexcept {
++	return _wgetenv(name);
++}
++
++[[nodiscard]] inline std::wstring ModuleDirectoryW(const void* address_in_module) {
++	HMODULE self = nullptr;
++	if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++	                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++	                       reinterpret_cast<LPCWSTR>(address_in_module), &self) == 0 ||
++	    self == nullptr) {
++		return L".";
++	}
++	std::wstring buffer(MAX_PATH, L'\0');
++	for (;;) {
++		const DWORD length = GetModuleFileNameW(self, buffer.data(), static_cast<DWORD>(buffer.size()));
++		if (length == 0) {
++			return L".";
++		}
++		if (length < buffer.size()) {
++			buffer.resize(length);
++			return ParentDirectoryW(buffer);
++		}
++		if (buffer.size() >= 32768) {
++			return L".";
++		}
++		buffer.resize(buffer.size() * 2);
++	}
++}
++#endif
++
++} // namespace Libs::Graphics::UpscalerPaths
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_UPSCALERPATHS_H_
+diff --git a/tests/UpscalerPathsTests.cpp b/tests/UpscalerPathsTests.cpp
+new file mode 100644
+index 0000000..25f92df
+--- /dev/null
++++ b/tests/UpscalerPathsTests.cpp
+@@ -0,0 +1,75 @@
++#include "graphics/host_gpu/renderer/upscalerPaths.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace {
++
++using namespace Libs::Graphics::UpscalerPaths;
++
++void ExpectEq(const std::wstring& actual, const std::wstring& expected, const char* label) {
++	if (actual != expected) {
++		std::fprintf(stderr, "FAIL %s: expected '%ls', got '%ls'\n", label, expected.c_str(),
++		             actual.c_str());
++		std::exit(1);
++	}
++}
++
++void TestParentDirectory() {
++	ExpectEq(ParentDirectoryW(L"C:\\Games\\AstroHybrid\\Build\\RunHybrid\\kyty_gpu.dll"),
++	         L"C:\\Games\\AstroHybrid\\Build\\RunHybrid", "normal windows path");
++	ExpectEq(ParentDirectoryW(L"C:/Games/AstroHybrid/kyty_gpu.dll"), L"C:/Games/AstroHybrid",
++	         "forward slash path");
++	ExpectEq(ParentDirectoryW(L"C:\\kyty_gpu.dll"), L"C:\\", "drive root file");
++	ExpectEq(ParentDirectoryW(L"kyty_gpu.dll"), L".", "bare filename");
++	ExpectEq(ParentDirectoryW(L""), L".", "empty path");
++}
++
++void TestSdkDirectoryResolution() {
++	const std::wstring mod = L"C:\\Users\\Jos\u00e9\\AstroHybrid\\Build\\RunHybrid";
++	ExpectEq(ResolveSdkDirectoryW(nullptr, mod), mod, "unset env falls back to module dir");
++	ExpectEq(ResolveSdkDirectoryW(L"", mod), mod, "empty env falls back to module dir");
++	ExpectEq(ResolveSdkDirectoryW(L"D:\\Custom\\SDK\\", mod), L"D:\\Custom\\SDK",
++	         "explicit env wins and trims trailing backslash");
++	ExpectEq(ResolveSdkDirectoryW(L"D:\\", mod), L"D:\\", "drive root preserved");
++	ExpectEq(ResolveSdkDirectoryW(L"C:\\Instalaci\u00f3n \u00d1 \u6e38\u620f\\bin\\", mod),
++	         L"C:\\Instalaci\u00f3n \u00d1 \u6e38\u620f\\bin", "unicode path preserved");
++}
++
++void TestNgxDataDirectoryResolution() {
++	const std::wstring mod = L"C:\\Games\\AstroHybrid\\Build\\RunHybrid";
++	ExpectEq(ResolveNgxDataDirectoryW(nullptr, mod),
++	         L"C:\\Games\\AstroHybrid\\Build\\RunHybrid\\ngx-data",
++	         "default ngx data lives next to module");
++	ExpectEq(ResolveNgxDataDirectoryW(L"", L"C:\\"), L"C:\\ngx-data",
++	         "root module dir does not double slash");
++	ExpectEq(ResolveNgxDataDirectoryW(L"D:\\Logs\\ngx\\", mod), L"D:\\Logs\\ngx",
++	         "explicit ASTROHYBRID_NGX_DATA_PATH override");
++}
++
++void TestJoinPath() {
++	ExpectEq(JoinPathW(L"C:\\Dir", L"sl.interposer.dll"), L"C:\\Dir\\sl.interposer.dll",
++	         "join standard");
++	ExpectEq(JoinPathW(L"C:\\Dir\\", L"\\sl.interposer.dll"), L"C:\\Dir\\sl.interposer.dll",
++	         "join avoids duplicate separators");
++	ExpectEq(JoinPathW(L"", L"sl.interposer.dll"), L"sl.interposer.dll", "join empty base");
++}
++
++} // namespace
++
++int main() {
++	TestParentDirectory();
++	TestSdkDirectoryResolution();
++	TestNgxDataDirectoryResolution();
++	TestJoinPath();
++#if defined(_WIN32)
++	const auto dir = ModuleDirectoryW(reinterpret_cast<const void*>(&main));
++	if (dir.empty() || dir == L".") {
++		std::fprintf(stderr, "FAIL ModuleDirectoryW returned '%ls'\n", dir.c_str());
++		return 1;
++	}
++#endif
++	std::printf("UpscalerPathsTests: all passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
