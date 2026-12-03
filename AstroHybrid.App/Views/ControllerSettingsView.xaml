@@ -26,16 +26,30 @@
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
 
-                        <TextBlock Grid.Column="0" Style="{StaticResource BodyTextStyle}" Text="Preferred Controller" VerticalAlignment="Center" Width="150"/>
-                        <ComboBox Grid.Column="1"
+                        <TextBlock Grid.Row="0" Grid.Column="0" Style="{StaticResource BodyTextStyle}" Text="Preferred Controller" VerticalAlignment="Center" Width="150"/>
+                        <ComboBox Grid.Row="0" Grid.Column="1"
                                   ItemsSource="{Binding ControllerLabels}"
                                   SelectedIndex="{Binding ControllerIndex}"
                                   Style="{StaticResource ModernComboBoxStyle}" HorizontalAlignment="Stretch" MaxWidth="400"/>
+
+                        <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource BodyTextStyle}" Text="Controller Prompts" VerticalAlignment="Center" Width="150" Margin="0,10,0,0"/>
+                        <ComboBox Grid.Row="1" Grid.Column="1"
+                                  ItemsSource="{Binding PromptLabels}"
+                                  SelectedIndex="{Binding PromptIndex}"
+                                  Style="{StaticResource ModernComboBoxStyle}" HorizontalAlignment="Stretch" MaxWidth="400" Margin="0,10,0,0"/>
                     </Grid>
 
                     <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,8,0,0" TextWrapping="Wrap">
                         Auto detects the controller you press. PlayStation and Switch Pro controllers support motion and haptics. Xbox controllers use View/Back button for tilt.
+                    </TextBlock>
+
+                    <TextBlock Style="{StaticResource MutedTextStyle}" Margin="0,4,0,0" TextWrapping="Wrap">
+                        Changes the button icons displayed in the game.
                     </TextBlock>
                 </StackPanel>
             </Border>

@@ -73,6 +73,7 @@ Command line: `AstroHybrid.exe --setup "<dump folder, .zar, .pkg or image>"` run
 - **Full Controller Support:**
   - **DualSense:** HD haptics, controller speaker, adaptive triggers (adjustable strength), light bar, and gyro/accelerometer motion.
   - **DualShock 4, Xbox, Switch Pro & Generic Pads:** Full support with customizable vibration strength, Switch gyro calibration, and right-stick tilt/motion controls.
+  - **Controller Prompts:** Controller page → Preferred Controller → Controller Prompts switches the in-game button icons and Accessibility button text (31 languages) between PlayStation (default) and Xbox. The choice is independent of the pad you use and is applied on the next start: the launcher writes the patched files to `mods/`, so the dump and your own mods are left untouched. Verified with PPSA21564 01.007.000 and PPSA21567 01.019.000 (face buttons, L1/L2/R1/R2, discovery prompts, and Accessibility button text); the D-pad, touch pad, microphone icons, and pre-rendered tutorial videos are unchanged.
 
 ## Notes on Upscaling & Frame Generation
 

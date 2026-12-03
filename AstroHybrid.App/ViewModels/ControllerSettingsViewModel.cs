@@ -31,6 +31,23 @@ namespace AstroHybrid.App.ViewModels
             }
         }
 
+        public string[] PromptLabels => new[] { ControllerPrompts.PlayStationLabel, ControllerPrompts.XboxLabel };
+
+        public int PromptIndex
+        {
+            get => _mainViewModel.Settings.ControllerPrompts;
+            set
+            {
+                int prompt = value == ControllerPrompts.Xbox ? ControllerPrompts.Xbox : ControllerPrompts.PlayStation;
+                if (_mainViewModel.Settings.ControllerPrompts != prompt)
+                {
+                    _mainViewModel.Settings.ControllerPrompts = prompt;
+                    OnPropertyChanged();
+                    _mainViewModel.OnPropertyChanged(nameof(MainWindowViewModel.Settings));
+                }
+            }
+        }
+
         public string[] RumbleLabels => new[] { "Off", "Almost off (5%)", "Minimal (10%)", "Very light (20%)", "Light (40%)", "Medium (70%, recommended)", "Full (100%)", "Strong (150%)", "Custom..." };
 
         // Percent behind every label; -1 is the "Custom" row, which uses the number box.

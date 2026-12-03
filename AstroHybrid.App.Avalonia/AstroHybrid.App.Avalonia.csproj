@@ -24,6 +24,14 @@
     <AvaloniaResource Include="Assets/**" />
   </ItemGroup>
 
+  <!-- Shared controller-prompt patcher and its generated BC7 block data. -->
+  <ItemGroup>
+    <Compile Include="..\AstroHybrid.App\Services\ControllerPrompts.cs" Link="Services\ControllerPrompts.cs" />
+    <EmbeddedResource Include="..\AstroHybrid.App\Resources\controller-prompts.bin" Link="Resources\controller-prompts.bin">
+      <LogicalName>AstroHybrid.App.Resources.controller-prompts.bin</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
   <!-- The Home badge shows the build commit. The shipped folder is not a git
        checkout, so the SHA is captured at build time next to the binary. -->
   <Target Name="WriteBuildInfo" AfterTargets="Build">

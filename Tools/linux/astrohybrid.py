@@ -254,6 +254,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             except OSError:
                 pass
     env = os.environ.copy()
+    # Mods: a file under mods/ replaces the game file at the same path below /app0 (as Run-AstroHybrid.bat does).
+    if "APS5_PATH_OVERLAYS" not in env:
+        mods = ROOT / "mods"
+        if mods.is_dir():
+            env["APS5_PATH_OVERLAYS"] = f"/app0={mods}"
     if args.hybrid:
         env.setdefault("APS5_GPU_ENGINE", "kyty")
         env.setdefault("APS5_HOST_IMPORT_MIB", "11264")

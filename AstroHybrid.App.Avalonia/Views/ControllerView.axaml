@@ -9,13 +9,19 @@
       <Border Classes="card">
         <StackPanel>
           <TextBlock Text="Controller" Classes="section" Margin="0,0,0,10" />
-          <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto" RowSpacing="8">
+          <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8">
             <TextBlock Grid.Row="0" Grid.Column="0" Text="Preferred Controller" Classes="body"
                        VerticalAlignment="Center" />
             <ComboBox Grid.Row="0" Grid.Column="1" x:Name="ControllerBox" Width="400"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
             <TextBlock Grid.Row="1" Grid.Column="1" Classes="muted"
                        Text="Auto detects the controller you press. PlayStation and Switch Pro controllers support motion and haptics. Xbox controllers use View/Back button for tilt." />
+            <TextBlock Grid.Row="2" Grid.Column="0" Text="Controller Prompts" Classes="body"
+                       VerticalAlignment="Center" />
+            <ComboBox Grid.Row="2" Grid.Column="1" x:Name="PromptBox" Width="400"
+                      HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
+            <TextBlock Grid.Row="3" Grid.Column="1" Classes="muted"
+                       Text="Changes the button icons displayed in the game." />
           </Grid>
         </StackPanel>
       </Border>
