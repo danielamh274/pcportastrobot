@@ -1,2 +1,5 @@
 # Shell scripts run on Linux: keep LF line endings in every checkout (CRLF breaks bash).
 *.sh text eol=lf
+
+# git am --keep-cr needs LF patch files, including on Git for Windows.
+*.patch text eol=lf
