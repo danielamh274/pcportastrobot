@@ -12,7 +12,7 @@ namespace AstroHybrid.App.Services
     // (Build\RunHybrid\PipelineLists\PPSA21567.kyplst, offsets and hashes only, no game code); Kyty builds every
     // shader and pipeline of it (KYTY_PIPELINE_LIST_PREPARE=1), saves its caches and exits. Without it a new
     // player meets hundreds of skipped draws and stutters while the game builds them on the fly.
-    // Runs again when kyty_gpu.dll, the list, the graphics driver or the game's KYTY_* switches change.
+    // Runs again when kyty_gpu.dll, a list or the graphics driver changes.
     public static class ShaderPrep
     {
         public enum Result { Done, NoList, Failed, Cancelled }
@@ -37,6 +37,25 @@ namespace AstroHybrid.App.Services
         };
 
         public static string ListPath(string runHybrid) => Path.Combine(runHybrid, "PipelineLists", "PPSA21567.kyplst");
+
+        // A pipeline list recorded with this port's own Kyty build (Tools\hybrid\record_pipeline_list.ps1). The shipped
+        // list was recorded by players on upstream Kyty int22: its shaders and compute pipelines are rebuilt here, but its
+        // graphics pipelines never match the ones this build creates (another revision describes their state
+        // differently), so on their own they leave every level's graphics pipelines to compile during play.
+        public const string HybridListFile = "PPSA21567.hybrid.kyplst";
+
+        public static string HybridListPath(string runHybrid) => Path.Combine(runHybrid, "PipelineLists", HybridListFile);
+
+        // The KYTY_PIPELINE_LIST value of each preparation pass, in order: the shipped list ("1" names
+        // PipelineLists\PPSA21567.kyplst), then the hybrid-recorded list. Kyty prepares one list per run, and its list
+        // tool cannot merge lists stamped for different game versions.
+        public static IReadOnlyList<string> ListSettings(string runHybrid)
+        {
+            var settings = new List<string>();
+            if (File.Exists(ListPath(runHybrid))) settings.Add("1");
+            if (File.Exists(HybridListPath(runHybrid))) settings.Add(Path.Combine("PipelineLists", HybridListFile));
+            return settings;
+        }
 
         private static string MarkerPath(string runHybrid) => Path.Combine(runHybrid, "_PipelineCache", MarkerFile);
 
@@ -68,7 +87,7 @@ namespace AstroHybrid.App.Services
                     EffectiveValue(variables, "ASTROHYBRID_SHADER_LIST") == "0" ||
                     EffectiveValue(variables, "ASTROHYBRID_SHADER_CACHE") == "0")
                     return false;
-                if (!File.Exists(ListPath(runHybrid)) || ExecutablePath(runHybrid, variables) == null) return false;
+                if (ListSettings(runHybrid).Count == 0 || ExecutablePath(runHybrid, variables) == null) return false;
                 var marker = MarkerPath(runHybrid);
                 return !File.Exists(marker) || File.ReadAllText(marker).Trim() != Key(runHybrid, variables, launchEnvironment);
             }
@@ -99,52 +118,10 @@ namespace AstroHybrid.App.Services
             var executable = ExecutablePath(runHybrid, variables);
             var variant = executable == null ? "none" : $"{Path.GetFileName(executable)} {Stamp(new FileInfo(executable))}";
             var gpu = EffectiveValue(variables, "ANYPS5_GPU") ?? "auto";
-            var switches = SwitchDigest(launchEnvironment ?? FallbackEnvironment(variables));
-            return $"renderer {Stamp(dll)} | list {Stamp(list)} | preset {Stamp(preset)} | variant {variant} | gpu {gpu} | switches {switches} | drivers {Drivers()}";
-        }
-
-        // This process's environment with the launcher's variables on top: what the game sees, minus the
-        // batch file's own defaults.
-        private static Dictionary<string, string> FallbackEnvironment(IReadOnlyDictionary<string, string> variables)
-        {
-            var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
-            {
-                if (entry.Key is string name && entry.Value is string value) environment[name] = value;
-            }
-            foreach (var kvp in variables) environment[kvp.Key] = kvp.Value;
-            return environment;
-        }
-
-        // SHA-256 (first 16 hex digits) over the sorted NAME=VALUE pairs of every KYTY_* variable except the
-        // runtime-only ones. Names compare case-insensitively, as Windows environment names do.
-        public static string SwitchDigest(IReadOnlyDictionary<string, string> environment)
-        {
-            var text = new StringBuilder();
-            foreach (var kvp in environment
-                .Where(e => e.Key.StartsWith("KYTY_", StringComparison.OrdinalIgnoreCase) && !RuntimeOnlySwitches.Contains(e.Key))
-                .OrderBy(e => e.Key.ToUpperInvariant(), StringComparer.Ordinal))
-            {
-                text.Append(kvp.Key.ToUpperInvariant()).Append('=').Append(kvp.Value).Append('\n');
-            }
-            using var sha = SHA256.Create();
-            var digest = sha.ComputeHash(Encoding.UTF8.GetBytes(text.ToString()));
-            return string.Concat(digest.Take(8).Select(b => b.ToString("x2")));
-        }
-
-        // Parses the NAME=VALUE lines of cmd's "set" (Run-AstroHybrid.bat with ASTROHYBRID_PRINT_ENV=1).
-        // Skips lines without a name, such as cmd's per-drive "=C:" entries, and drops the print switch itself.
-        public static Dictionary<string, string> ParseEnvironment(IEnumerable<string> lines)
-        {
-            var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var line in lines)
-            {
-                var separator = line.IndexOf('=');
-                if (separator <= 0) continue;
-                environment[line.Substring(0, separator)] = line.Substring(separator + 1);
-            }
-            environment.Remove(PrintEnvironmentVariable);
-            return environment;
+            // The hybrid list's stamp only when it exists: markers written before it keep matching without one.
+            var hybrid = new FileInfo(HybridListPath(runHybrid));
+            var hybridPart = hybrid.Exists ? $" | hybrid list {Stamp(hybrid)}" : "";
+            return $"renderer {Stamp(dll)} | list {Stamp(list)}{hybridPart} | preset {Stamp(preset)} | variant {variant} | gpu {gpu} | drivers {Drivers()}";
         }
 
         private static string Drivers()

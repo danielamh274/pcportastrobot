@@ -123,9 +123,45 @@ namespace AstroHybrid.App.Services
         {
             var runHybridPath = Path.Combine(_rootDirectory, "Build", "RunHybrid");
             var exePath = ShaderPrep.ExecutablePath(runHybridPath, variables);
-            if (exePath == null || !File.Exists(ShaderPrep.ListPath(runHybridPath)))
+            var lists = ShaderPrep.ListSettings(runHybridPath);
+            if (exePath == null || lists.Count == 0)
                 return ShaderPrep.Result.NoList;
 
+            // One helper run per list (the shipped list, then a hybrid-recorded one, ShaderPrep.ListSettings); the
+            // program and driver caches build up across the runs. The marker is written once every list is prepared.
+            // A failed run (the helper can end before it saves its caches) does not skip the next list: each
+            // run saves its own caches. Without the marker the next start prepares again.
+            var prepared = 0;
+            var failed = false;
+            for (var pass = 0; pass < lists.Count; pass++)
+            {
+                var passStatus = lists.Count == 1 || status == null ? status : new PassProgress(status, pass + 1, lists.Count);
+                var result = await RunShaderPrepPassAsync(runHybridPath, exePath, lists[pass], variables, passStatus, ct);
+                if (result == ShaderPrep.Result.Cancelled) return result;
+                if (result == ShaderPrep.Result.Failed) failed = true;
+                else if (result == ShaderPrep.Result.Done) prepared++;
+                else AppendDebugLog($"Shader preparation: {lists[pass]} is not a usable pipeline list for this game; skipped.");
+            }
+            if (failed) return ShaderPrep.Result.Failed;
+            if (prepared == 0) return ShaderPrep.Result.NoList;
+            ShaderPrep.MarkDone(runHybridPath, variables);
+            return ShaderPrep.Result.Done;
+        }
+
+        // "(2 of 2)" after each step of a preparation pass, reported synchronously.
+        private sealed class PassProgress : IProgress<string>
+        {
+            private readonly IProgress<string> _inner;
+            private readonly int _pass;
+            private readonly int _passes;
+            public PassProgress(IProgress<string> inner, int pass, int passes) { _inner = inner; _pass = pass; _passes = passes; }
+            public void Report(string value) => _inner.Report($"{value} ({_pass} of {_passes})");
+        }
+
+        // One run of the preparation helper for the list KYTY_PIPELINE_LIST names.
+        private async Task<ShaderPrep.Result> RunShaderPrepPassAsync(string runHybridPath, string exePath, string listSetting,
+            Dictionary<string, string> variables, IProgress<string>? status, CancellationToken ct)
+        {
             var psi = new ProcessStartInfo
             {
                 FileName = exePath,
@@ -154,7 +190,7 @@ namespace AstroHybrid.App.Services
             psi.EnvironmentVariables["APS5_GPU_ENGINE"] = "kyty";
             psi.EnvironmentVariables["KYTY_GPU_HOST_MODULE"] = "astrohybrid_host.dll";
             psi.EnvironmentVariables["KYTY_HANG_WATCHDOG"] = "0";
-            psi.EnvironmentVariables["KYTY_PIPELINE_LIST"] = "1";
+            psi.EnvironmentVariables["KYTY_PIPELINE_LIST"] = listSetting;
             psi.EnvironmentVariables["KYTY_PIPELINE_LIST_CROSS"] = "1";
             psi.EnvironmentVariables["KYTY_PIPELINE_LIST_PREPARE"] = "1";
             psi.EnvironmentVariables["ASTROHYBRID_CACHE_TITLE_ID"] = "PPSA21567";
@@ -188,10 +224,9 @@ namespace AstroHybrid.App.Services
                 // cache is complete even when the process then fails during teardown (seen: 0xC0000409).
                 if (process.ExitCode != 0)
                     AppendDebugLog($"Shader preparation finished but the helper exited with {process.ExitCode} while closing; cache kept.");
-                ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
                 return ShaderPrep.Result.Done;
             }
-            AppendDebugLog($"Shader preparation did not complete (exit {process.ExitCode}, done={sawDone}).");
+            AppendDebugLog($"Shader preparation of {listSetting} did not complete (exit {process.ExitCode}, done={sawDone}).");
             return ShaderPrep.Result.Failed;
         }
 

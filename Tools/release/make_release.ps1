@@ -97,6 +97,10 @@ $lists = @(Get-ChildItem $pl -Filter '*.kyplst' -File -ErrorAction SilentlyConti
 if (-not ($lists | Where-Object Name -eq 'PPSA21567.kyplst')) { throw "Build\RunHybrid\PipelineLists\PPSA21567.kyplst is missing: fresh installs would compile every shader during play" }
 New-Item -ItemType Directory -Force (Join-Path $run 'PipelineLists') | Out-Null
 $lists | Copy-Item -Destination (Join-Path $run 'PipelineLists')
+# The list recorded with this port's own build (Tools\hybrid\record_pipeline_list.ps1), kept in the repository: its
+# graphics pipelines are the ones the game creates; the launcher prepares it after the shipped list.
+Get-ChildItem (Join-Path $root 'Source\pipeline-lists') -Filter '*.kyplst' -File -ErrorAction SilentlyContinue |
+    Copy-Item -Destination (Join-Path $run 'PipelineLists')
 # Intel XeSS Super Resolution (ASTROHYBRID_XESS): libxess.dll from the XeSS SDK's bin folder
 # (https://github.com/intel/xess), redistributable unmodified under the Intel Simplified Software
 # License; put it and that licence (as xess.license.txt) in Build\RunHybrid. Optional: without it
