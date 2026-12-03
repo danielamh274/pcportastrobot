@@ -179,6 +179,16 @@ The initial runs used private fixtures. These commands carry over their controll
 
 A live Dillo check using the public command, the same private start fixture and a scripted Enter measured 873 native flips over 14.55 seconds. The start capture shows Astro mounted on the safe triangle and the end capture shows the armadillo on the near spiked wedge. A manually played stock-save handoff still needs independent verification.
 
+The **Trapped in Time final-checkpoint route** uses the same cave handoff and first-board approach, then boosts from the board and crosses the higher red shelf to the final checkpoint. Use a `libScePad.prx` built with AnyPS5 patch 0043 or later and keep the same pad library in both benchmark arms.
+
+```sh
+python Tests/replay_opening_route.py trapped-in-time-final-checkpoint-01 benchmark-run --manual --log Logs/hybrid-run.out.log --measure
+```
+
+The script queues the entire 17.5-second input sequence in one atomic write after the starting flip acknowledgement. Rows contain the offset in milliseconds, hold time in milliseconds, button mask, and four stick bytes. The guest polls every 100 ms and schedules every row relative to the same pickup time. The script allows another 150 ms for pickup and the final pad sample, releases the pad, and requests an ending flip acknowledgement. At the end, capture Astro on the patterned floor at the final checkpoint with the marker lit blue. The printed flip window measures performance. The capture verifies the position. Use the same environment and frame-window reporter as for the other routes.
+
+The public CLI smoke used an isolated cave fixture and a scripted approach through the ordinary warp. Astro reached the patterned red checkpoint floor and the final marker was lit blue. This smoke used the scout launcher. It sampled zero external shader workers across the run, and it did not produce a comparison-qualified worker report for the public command’s window. The acknowledged window contained 1,068 native flips over 17.82 seconds at 59.94 FPS. The slowest ten seconds held 59.8 FPS and p99 was 17.11 ms. A manually played approach from a stock save still needs a live check.
+
 ### Replaying these routes
 
 1. Use a private copy of the launcher settings and save. Enable `KYTY_FRAME_TIMES_LOG` and `KYTY_LIVE_FILE`. Set `ASTROHYBRID_DLSSG=0`, `ASTROHYBRID_FSRFG=0` and `ASTROHYBRID_FPS_LIMIT=unlimited`. Warm the cache, then alternate fresh control and patched boots, reversing their order for the second pair. Repeat with `ASTROHYBRID_FPS_LIMIT=60` to check pacing.

@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Thu, 3 Dec 2026 04:00:00 -0800
+Subject: [PATCH] feat(pad): queue analog input in controller timelines
+
+Accept four optional stick bytes on each version 1 timeline row. Keep
+button-only rows and gaps under the existing pad merge rules. Reject
+partial axes and invalid rows before installing the timeline.
+
+---
+diff --git a/core/libs/prx/libScePad/include/InputCommandFile.hpp b/core/libs/prx/libScePad/include/InputCommandFile.hpp
+--- a/core/libs/prx/libScePad/include/InputCommandFile.hpp
++++ b/core/libs/prx/libScePad/include/InputCommandFile.hpp
+@@ -96,8 +96,19 @@
+                 if (eventText.find('-') != std::string::npos) return {};
+                 fields.clear();
+                 fields.str(eventText);
+-                std::uint64_t start = 0, duration = 0, buttons = 0;
+-                if (!(fields >> start >> duration >> buttons) || fields >> extra) return {};
++                std::uint64_t values[7]{};
++                std::size_t fieldCount = 0;
++                for (; fieldCount < std::size(values); ++fieldCount) {
++                    fields >> std::ws;
++                    if (fields.eof()) break;
++                    if (!(fields >> values[fieldCount])) return {};
++                    if (!fields.eof()) {
++                        const auto next = fields.peek();
++                        if (next != ' ' && (next < '\t' || next > '\r')) return {};
++                    }
++                }
++                if ((fieldCount != 3 && fieldCount != 7) || fields >> extra) return {};
++                const auto start = values[0], duration = values[1], buttons = values[2];
+                 if ((buttons & ~(0x10fffeull | TouchLeftBit | TouchRightBit)) != 0 || duration == 0 || duration > 5000 ||
+                     start < previousEnd || start > 3600000 - duration) return {};
+                 previousEnd = start + duration;
+@@ -105,6 +116,13 @@
+                 input.buttons = static_cast<std::uint32_t>(buttons & 0x10fffeull);
+                 input.touchLeft = (buttons & TouchLeftBit) != 0;
+                 input.touchRight = (buttons & TouchRightBit) != 0;
++                input.hasSticks = fieldCount == 7;
++                if (input.hasSticks) {
++                    for (std::size_t axis = 0; axis < input.sticks.size(); ++axis) {
++                        if (values[axis + 3] > 255) return {};
++                        input.sticks[axis] = static_cast<std::uint8_t>(values[axis + 3]);
++                    }
++                }
+                 command.events.push_back({start * 1000, previousEnd * 1000, input});
+             }
+             file >> std::ws;
+diff --git a/core/libs/prx/libScePad/tests/InputCommandFile.cpp b/core/libs/prx/libScePad/tests/InputCommandFile.cpp
+--- a/core/libs/prx/libScePad/tests/InputCommandFile.cpp
++++ b/core/libs/prx/libScePad/tests/InputCommandFile.cpp
+@@ -100,6 +100,34 @@
+         Check(sticks.Poll(1400000) == Pad::InputCommandFile::Input{});
+         write("APS5_PAD_TIMELINE 1 17 1\n0 100 8388608\n");
+         Check(sticks.Poll(1500000) == Pad::InputCommandFile::Input{});
++        write("APS5_PAD_TIMELINE 1 17 3\n+10 +50 +2113536 +0 255 128 42\n60 15 0 128 128 128 128\n90 10 +16  \n");
++        Check(sticks.Poll(1600000) == Pad::InputCommandFile::Input{});
++        Check(sticks.Poll(1610000) == Pad::InputCommandFile::Input{16384, true, {0, 255, 128, 42}, true, false});
++        Check(sticks.Poll(1660000) == Pad::InputCommandFile::Input{0, true, {128, 128, 128, 128}});
++        Check(sticks.Poll(1675000) == Pad::InputCommandFile::Input{});
++        Check(sticks.Poll(1690000) == Pad::InputCommandFile::Input{16});
++        Check(sticks.Poll(1700000) == Pad::InputCommandFile::Input{});
++
++        const std::string badAxes[] = {
++            "0 100 16 0 1 2",
++            "0 100 16 0 1 2 256",
++            "0 100 16 0 1 2 -1",
++            "0 100 16 0 1 2 3x",
++            "0 100 16+0 1 2 3",
++            "0 100+16",
++            "0 100 16 0 1 2 3 4",
++        };
++        clock = 1800000;
++        for (const auto& row : badAxes) {
++            write("APS5_PAD_TIMELINE 1 18 2\n" + row + "\n100 1 8\n");
++            Check(sticks.Poll(clock) == Pad::InputCommandFile::Input{});
++            clock += 100000;
++        }
++        write("APS5_PAD_TIMELINE 1 18 1\n0 500 16 0 1 2 3\n");
++        Check(sticks.Poll(clock) == Pad::InputCommandFile::Input{16, true, {0, 1, 2, 3}});
++        write("19 0 1 128 128 128 128\n");
++        Check(sticks.Poll(clock + 100000) == Pad::InputCommandFile::Input{0, true, {128, 128, 128, 128}});
++        Check(sticks.Poll(clock + 200000) == Pad::InputCommandFile::Input{});
+         std::filesystem::remove(path);
+         std::cout << "Controller timeline runtime cases passed\n";
+         return 0;
+-- 
+2.47.3

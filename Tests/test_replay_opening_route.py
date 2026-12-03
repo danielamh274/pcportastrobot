@@ -263,6 +263,60 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(release[2].split()[1:], replay.command(1).split()[1:])
         self.assertNotIn("Traversal window", self.output.getvalue())
 
+    def test_checkpoint_publishes_one_timeline_between_acknowledgements(self):
+        def arm(_):
+            self.at(50, lambda: self.append_log(replay.TOWER_SUSPENSION))
+
+        with patch("builtins.input", side_effect=arm) as prompt:
+            self.run_route(replay.TOWER_CHECKPOINT_ROUTE)
+        prompt.assert_called_once()
+        self.assertIn("final checkpoint marker is lit blue", self.output.getvalue())
+        start, timeline, release, end = self.writes
+        self.assertEqual((start[1], timeline[1], release[1], end[1]),
+                         (self.live, self.pad, self.pad, self.live))
+        self.assertEqual(timeline[0], start[0])
+        header, *rows = timeline[2].splitlines()
+        self.assertEqual(header.split(), [b"APS5_PAD_TIMELINE", b"1", b"10000000000", b"20"])
+        self.assertEqual(rows[0], b"400 640 0 78 158 128 128")
+        self.assertEqual(rows[-1], b"17250 250 0 128 128 128 128")
+        self.assertEqual(release[0] - timeline[0],
+                         (17500 + replay.PAD_POLL_MARGIN_MS) * 1_000_000)
+        self.assertEqual(release[2], replay.command(10_000_000_001))
+        self.assertIn(f"Traversal window {start[0]}:{end[0]}", self.output.getvalue())
+
+    def test_checkpoint_releases_if_the_cave_state_restores(self):
+        def arm(_):
+            self.at(50, lambda: self.append_log(replay.TOWER_SUSPENSION))
+            self.at(replay.TOWER_HANDOFF_MS + 600, lambda: self.append_log(
+                replay.TOWER_CAVE + b"restore to 7 (current: 6)"
+            ))
+
+        with patch("builtins.input", side_effect=arm) as prompt:
+            with self.assertRaisesRegex(RuntimeError, "restored"):
+                self.run_route(replay.TOWER_CHECKPOINT_ROUTE)
+        prompt.assert_called_once()
+        start, timeline, release = self.writes
+        self.assertEqual((start[1], timeline[1], release[1]), (self.live, self.pad, self.pad))
+        self.assertEqual(release[2], replay.command(10_000_000_001))
+        self.assertNotIn("Traversal window", self.output.getvalue())
+
+    def test_checkpoint_refuses_to_overwrite_another_pad_writer(self):
+        def arm(_):
+            self.at(50, lambda: self.append_log(replay.TOWER_SUSPENSION))
+            self.at(replay.TOWER_HANDOFF_MS + 600, lambda: self.pad.write_text("another writer"))
+
+        with patch("builtins.input", side_effect=arm):
+            with self.assertRaisesRegex(ValueError, "command file changed"):
+                self.run_route(replay.TOWER_CHECKPOINT_ROUTE)
+        self.assertEqual(self.pad.read_text(), "another writer")
+        self.assertNotIn("Traversal window", self.output.getvalue())
+
+    def test_checkpoint_documents_patched_pad_in_cli_help(self):
+        with patch("sys.argv", ["replay", "--help"]):
+            with self.assertRaisesRegex(SystemExit, "0"):
+                replay.main()
+        self.assertIn("AnyPS5 patch 0043", self.output.getvalue())
+
     def test_timed_pulse_can_set_right_stick(self):
         replay.play(self.pad, 1, b"", ((450, 200, 16384, 23, 42, 75, 201),), lambda: None)
         self.assertEqual(self.writes[0], (10_450_000_000, self.pad, b"2 16384 200 23 42 75 201\n"))

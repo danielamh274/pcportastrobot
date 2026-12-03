@@ -9,10 +9,27 @@ import time
 
 
 TOWER_ROUTE = "trapped-in-time-first-board-01"
+TOWER_CHECKPOINT_ROUTE = "trapped-in-time-final-checkpoint-01"
 
 
 # Each row contains the offset, hold time (both in ms), button mask and left stick X/Y.
 # Rows may include right stick X/Y. Omitted axes default to 128 (centered).
+TOWER_BOARD_APPROACH = (
+    (400, 640, 0, 78, 158),
+    (3300, 480, 16384, 22, 94),
+    (3780, 420, 0, 36, 108),
+    (5050, 260, 0, 69, 124),
+    (5850, 410, 512, 128, 128),
+    (6260, 700, 512, 0, 48),
+    (6960, 620, 0, 0, 48),
+    (8350, 210, 32768, 12, 150),
+    (8560, 1080, 0, 9, 159),
+    (9640, 250, 0, 0, 108),
+    (9950, 720, 512, 128, 128),
+    (10670, 500, 0, 0, 116),
+)
+
+
 ROUTES = {
     "creamy-canyon-01": (
         (250, 850, 0, 128, 20),
@@ -79,19 +96,19 @@ ROUTES = {
         (13440, 820, 0, 128, 128),
     ),
     TOWER_ROUTE: (
-        (400, 640, 0, 78, 158),
-        (3300, 480, 16384, 22, 94),
-        (3780, 420, 0, 36, 108),
-        (5050, 260, 0, 69, 124),
-        (5850, 410, 512, 128, 128),
-        (6260, 700, 512, 0, 48),
-        (6960, 620, 0, 0, 48),
-        (8350, 210, 32768, 12, 150),
-        (8560, 1080, 0, 9, 159),
-        (9640, 250, 0, 0, 108),
-        (9950, 720, 512, 128, 128),
-        (10670, 500, 0, 0, 116),
+        *TOWER_BOARD_APPROACH,
         (11300, 200, 0, 128, 128),
+    ),
+    TOWER_CHECKPOINT_ROUTE: (
+        *TOWER_BOARD_APPROACH,
+        (12050, 1050, 512, 128, 128),
+        (13100, 620, 16384, 128, 0),
+        (14050, 370, 16384, 212, 18),
+        (14580, 620, 16384, 212, 14),
+        (15200, 410, 0, 212, 19),
+        (15680, 510, 16384, 187, 10),
+        (16190, 300, 0, 145, 53),
+        (17250, 250, 0, 128, 128),
     ),
     # Chewy uses the recorded submission offsets, rounded to the nearest ms.
     "mighty-chewy-roof-01": (
@@ -121,9 +138,11 @@ LEVELS = {
     "dashing-dillo-wedge-01": ("symbol_challenge_triangle3", 0),
     "mighty-chewy-roof-01": ("enemy_gorilla", 0),
     TOWER_ROUTE: ("rocket_hourglass", 0),
+    TOWER_CHECKPOINT_ROUTE: ("rocket_hourglass", 0),
 }
 REGIONAL_TAIL_MS = {
     TOWER_ROUTE: 0,
+    TOWER_CHECKPOINT_ROUTE: 0,
     "dashing-dillo-wedge-01": 100,
     "mighty-chewy-roof-01": 350,
 }
@@ -134,6 +153,7 @@ ENCORE_LANDING = (
 TOWER_CAVE = b"PLAY: SubLevelLocator sublevel_locator [71BC5D5E-4095-C726-93D4-F597AC679027], "
 TOWER_SUSPENSION = TOWER_CAVE + b"state changed 7->6"
 TOWER_HANDOFF_MS = 2950
+PAD_POLL_MARGIN_MS = 150
 SECOND = 1_000_000_000
 LEVEL_START = b"GAME: Level has started: "
 
@@ -145,6 +165,14 @@ def wait_until(deadline):
 
 def command(sequence, buttons=0, hold_ms=1, x=128, y=128, rx=128, ry=128):
     return f"{sequence} {buttons} {hold_ms} {x} {y} {rx} {ry}\n".encode("ascii")
+
+
+def timeline_command(sequence, events):
+    rows = [f"APS5_PAD_TIMELINE 1 {sequence} {len(events)}"]
+    for offset, hold, buttons, x, y, *right in events:
+        rx, ry = right or (128, 128)
+        rows.append(f"{offset} {hold} {buttons} {x} {y} {rx} {ry}")
+    return ("\n".join(rows) + "\n").encode("ascii")
 
 
 def publish(path, current, replacement):
@@ -313,6 +341,27 @@ def play(path, sequence, current, events, on_start, before_pulse=None):
         publish(path, current, command(sequence + 1))
 
 
+def play_timeline(path, sequence, current, events, watch):
+    replacement = timeline_command(sequence, events)
+    offset, hold, *_ = events[-1]
+    submitted = False
+    try:
+        publish(path, current, replacement)
+        submitted = True
+        deadline = time.monotonic_ns() + (offset + hold + PAD_POLL_MARGIN_MS) * 1_000_000
+        while time.monotonic_ns() < deadline:
+            watch()
+            wait_until(min(deadline, time.monotonic_ns() + 100_000_000))
+        watch()
+    finally:
+        if not submitted and path.is_file() and not path.is_symlink():
+            # Replacement may have completed immediately before an interrupt.
+            with path.open("rb") as stream:
+                submitted = stream.read(len(replacement) + 1) == replacement
+        if submitted:
+            publish(path, replacement, command(sequence + 1))
+
+
 def replay(args, run_dir):
     pad_path = run_dir / "pad.txt"
     live_path = run_dir / "live.txt"
@@ -334,7 +383,8 @@ def replay(args, run_dir):
     print(f"Waiting for a fresh game log at {log_path}", flush=True)
     with open_log(log_path) as stream:
         log = RunLog(stream)
-        tower = args.route == TOWER_ROUTE
+        checkpoint = args.route == TOWER_CHECKPOINT_ROUTE
+        tower = checkpoint or args.route == TOWER_ROUTE
         guard = check_tower_handoff if tower else check_level
         level, delay = LEVELS[args.route]
         start_seq = None
@@ -354,21 +404,32 @@ def replay(args, run_dir):
                 wait_until(time.monotonic_ns() + delay * SECOND)
             if args.measure:
                 start_seq, live = mark(log, live_path, live, guard)
-            print(f"Replaying {args.route}", flush=True)
+            requirement = " with queued analog input (requires AnyPS5 patch 0043)" if checkpoint else ""
+            print(f"Replaying {args.route}{requirement}", flush=True)
 
-        play(pad_path, sequence, current, events, on_start,
-             (lambda: watch_tower(log)) if tower else None)
+        if checkpoint:
+            on_start()
+            play_timeline(pad_path, sequence, current, events, lambda: watch_tower(log))
+        else:
+            play(pad_path, sequence, current, events, on_start,
+                 (lambda: watch_tower(log)) if tower else None)
         if args.measure:
             tail_ms = REGIONAL_TAIL_MS.get(args.route, 1000)
             wait_until(time.monotonic_ns() + tail_ms * 1_000_000)
             if tower:
                 watch_tower(log)
             end_seq, _ = mark(log, live_path, live, guard)
+            if checkpoint:
+                print("Check that Astro is on the patterned floor and the final checkpoint marker is lit blue.",
+                      flush=True)
             print(f"Traversal window {start_seq}:{end_seq}", flush=True)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=f"{TOWER_CHECKPOINT_ROUTE} requires libScePad from AnyPS5 patch 0043 or later.",
+    )
     parser.add_argument("route", choices=ROUTES)
     parser.add_argument("run_dir", type=Path, help="existing directory for this run's command files")
     parser.add_argument("--log", type=Path, help="fresh launcher stdout log")
