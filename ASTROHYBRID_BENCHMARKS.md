@@ -117,6 +117,14 @@ We measured two sections inside `underwater_aerial_garden` using the 60 FPS-cap 
 | Coral and kelp to the fish school | 1 | 59.0 | 58.3 | 33.3 | 30.0 | 8 / 1,257 |
 | Aquarium floor beside the shield and sea grass | 1 | 59.8 | 59.4 | 17.1 | 42.7 | 3 / 1,274 |
 
+### Rotating platforms and Mighty Chewy
+
+With the same 60 FPS cap, an approximately 20.3-second Trapped in Time tower route averaged 51.2 native FPS. The slowest ten seconds ran at 50.7 FPS, p99 was 33.5 ms, and the 1% low was 29.7 FPS. Astro boosted repeatedly under the lower moving flipper, then returned to the patterned floor. The command processor was busy for 19.51 ms per flip. This private start fixture activates the final tower geometry. The natural cave-exit streaming state is still under investigation.
+
+In Dashing Dillo, the private start placed the original armadillo and Astro on the safe triangle beside the second rotating disk. A mounted jump landed on the solid wedge between the wires. Video and full-window screenshots showed the rider following the platform as it rotated from 5.21 through 6.60 seconds of the replay. That bracket delivered 83 native flips, about 59.7 FPS. A later electrical hit separated Astro from the ball. The recording used 30 frames per second independently of the game's 60 FPS cap. The matched symptoms and original report are in [issue #402](https://github.com/imnotsharingmyname/pcportastrobot/issues/402).
+
+Mighty Chewy's opening collapse and first successful rooftop landing delivered 60.0 native FPS over 4.77 seconds, with p99 at 17.1 ms. The player ran across the breaking roof and used the Bulldog Booster to reach the first group of enemies. The full combat rooftop and a complete ten-second minimum remain unverified on this sample.
+
 ### Replaying these routes
 
 1. Use a private copy of the launcher settings and save. Enable `KYTY_FRAME_TIMES_LOG` and `KYTY_LIVE_FILE`. Set `ASTROHYBRID_DLSSG=0`, `ASTROHYBRID_FSRFG=0` and `ASTROHYBRID_FPS_LIMIT=unlimited`. Warm the cache, then alternate fresh control and patched boots, reversing their order for the second pair. Repeat with `ASTROHYBRID_FPS_LIMIT=60` to check pacing.
