@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
 using AstroHybrid.App.Services;
+using AstroHybrid.App.Services.Trophies;
 
 namespace AstroHybrid.App.Models
 {
@@ -259,6 +260,44 @@ namespace AstroHybrid.App.Models
 
         [JsonPropertyName("autoCheckUpdates")]
         public bool AutoCheckUpdates { get; set; } = true;
+
+        // In-game trophy notifications (Trophies page); the game reads them as ASTROHYBRID_TROPHY_*.
+        [JsonPropertyName("trophyNotifications")]
+        public bool TrophyNotifications { get; set; } = TrophyNotificationOptions.DefaultEnabled;
+
+        [JsonPropertyName("trophyNotificationPosition")]
+        public string TrophyNotificationPosition { get; set; } = TrophyNotificationOptions.DefaultPosition;
+
+        [JsonPropertyName("trophyNotificationDuration")]
+        public int TrophyNotificationDuration { get; set; } = TrophyNotificationOptions.DefaultDuration;
+
+        [JsonPropertyName("trophyNotificationSize")]
+        public int TrophyNotificationSize { get; set; } = TrophyNotificationOptions.DefaultSize;
+
+        [JsonPropertyName("trophyNotificationSound")]
+        public bool TrophyNotificationSound { get; set; } = TrophyNotificationOptions.DefaultSound;
+
+        [JsonPropertyName("trophyNotificationVolume")]
+        public int TrophyNotificationVolume { get; set; } = TrophyNotificationOptions.DefaultVolume;
+
+        public void NormalizeTrophyNotifications()
+        {
+            TrophyNotificationPosition = TrophyNotificationOptions.NormalizePosition(TrophyNotificationPosition);
+            TrophyNotificationDuration = TrophyNotificationOptions.NormalizeDuration(TrophyNotificationDuration);
+            TrophyNotificationSize = TrophyNotificationOptions.NormalizeSize(TrophyNotificationSize);
+            TrophyNotificationVolume = TrophyNotificationOptions.NormalizeVolume(TrophyNotificationVolume);
+        }
+
+        // Notification settings only: trophy progress is never part of the launcher's settings.
+        public void ResetTrophyNotifications()
+        {
+            TrophyNotifications = TrophyNotificationOptions.DefaultEnabled;
+            TrophyNotificationPosition = TrophyNotificationOptions.DefaultPosition;
+            TrophyNotificationDuration = TrophyNotificationOptions.DefaultDuration;
+            TrophyNotificationSize = TrophyNotificationOptions.DefaultSize;
+            TrophyNotificationSound = TrophyNotificationOptions.DefaultSound;
+            TrophyNotificationVolume = TrophyNotificationOptions.DefaultVolume;
+        }
 
         // Vibration strength the game gets: the stored percent, or the old preset index mapped to percent.
         [JsonIgnore]

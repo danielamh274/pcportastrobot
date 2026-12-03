@@ -50,7 +50,7 @@ public partial class MainWindow : Window
             ["Home"] = NavHome,
             ["Graphics"] = NavGraphics,
             ["Controller"] = NavController,
-            ["Cheats"] = NavCheats,
+            ["Trophies"] = NavTrophies,
             ["Advanced"] = NavAdvanced,
             ["Installation"] = NavInstallation,
         };
@@ -140,7 +140,7 @@ public partial class MainWindow : Window
         // Pages are built on first visit; the constructor only builds Home.
         "Graphics" => _pages.TryGetValue("Graphics", out var graphics) ? graphics : new GraphicsView(_backend, _settings),
         "Controller" => _pages.TryGetValue("Controller", out var controller) ? controller : new ControllerView(_backend, _settings),
-        "Cheats" => _pages.TryGetValue("Cheats", out var cheats) ? cheats : new CheatsView(_backend, _settings),
+        "Trophies" => _pages.TryGetValue("Trophies", out var trophies) ? trophies : new TrophiesView(_backend, _settings),
         "Advanced" => _pages.TryGetValue("Advanced", out var advanced) ? advanced : new AdvancedView(_backend, _settings),
         "Installation" => _pages.TryGetValue("Installation", out var installation) ? installation : new InstallationView(_backend, _settings),
         _ => _pages.TryGetValue("Home", out var home)
@@ -207,7 +207,7 @@ public partial class MainWindow : Window
     private void ShowHome(object? sender, RoutedEventArgs e) => Select("Home");
     private void ShowGraphics(object? sender, RoutedEventArgs e) => Select("Graphics");
     private void ShowController(object? sender, RoutedEventArgs e) => Select("Controller");
-    private void ShowCheats(object? sender, RoutedEventArgs e) => Select("Cheats");
+    private void ShowTrophies(object? sender, RoutedEventArgs e) => Select("Trophies");
     private void ShowAdvanced(object? sender, RoutedEventArgs e) => Select("Advanced");
     private void ShowInstallation(object? sender, RoutedEventArgs e) => Select("Installation");
 

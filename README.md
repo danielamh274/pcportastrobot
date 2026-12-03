@@ -70,6 +70,7 @@ Command line: `AstroHybrid.exe --setup "<dump folder, .zar, .pkg or image>"` run
 - **Standalone ZArchive & Mods Support:** Supports standard dump folders, `app0.zar` within them, and standalone `.zar` files with quick required-entry validation, plus a dedicated `mods` folder.
 - **Built-in Performance Overlay:** Shows on-screen FPS and native game FPS (`F2`). Use `Shift+F2` for the detailed view, including the [effective render resolution](Docs/RENDER_RESOLUTION.md). `F11` / `Alt+Enter` toggles fullscreen.
 - **Laptop / Hybrid GPU Support:** Automatically detects discrete GPUs on Optimus / dual-GPU laptops and lets you pick your Vulkan adapter in Graphics settings.
+- **Local Trophies:** A Trophies page lists the game's trophies with your progress and shows an in-game notification for each new one, no PSN account or key needed ([details](Docs/TROPHIES.md)).
 - **Full Controller Support:**
   - **DualSense:** HD haptics, controller speaker, adaptive triggers (adjustable strength), light bar, and gyro/accelerometer motion.
   - **DualShock 4, Xbox, Switch Pro & Generic Pads:** Full support with customizable vibration strength, Switch gyro calibration, and right-stick tilt/motion controls.

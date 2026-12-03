@@ -683,6 +683,9 @@ namespace AstroHybrid.App.Services
             }
             if (!settings.TriggerState) env["APS5_PAD_TRIGGER_STATE"] = "0";
             if (settings.SkipIntro) env["ASTROHYBRID_SKIP_INTRO"] = "1";
+            foreach (var pair in Trophies.TrophyNotificationOptions.Environment(settings.TrophyNotifications, settings.TrophyNotificationPosition,
+                         settings.TrophyNotificationDuration, settings.TrophyNotificationSize, settings.TrophyNotificationSound, settings.TrophyNotificationVolume))
+                env[pair.Key] = pair.Value;
             env["KYTY_SUBMIT_WAIT_BEFORE_SIGNAL"] = settings.EffectiveAsyncVulkanStaging(selectedGpuVendor) ? "1" : "0";
 
             // Cloth/blanket/bubble stability (#30, #35): the commit epoch fast path only for read-only

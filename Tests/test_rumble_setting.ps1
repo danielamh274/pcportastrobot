@@ -112,7 +112,8 @@ $refs = Get-ChildItem $release -Filter *.dll | ForEach-Object { "/r:$($_.FullNam
 & $roslyn /nologo /target:exe /langversion:latest /nullable:enable "/out:$work\RumbleTest.exe" `
     $refs `
     (Join-Path $root 'AstroHybrid.App\Services\RumbleSetting.cs') `
-    (Join-Path $root 'AstroHybrid.App\Models\AppSettings.cs') $source
+    (Join-Path $root 'AstroHybrid.App\Models\AppSettings.cs') `
+    (Join-Path $root 'AstroHybrid.App\Services\Trophies\TrophyNotificationOptions.cs') $source
 if ($LASTEXITCODE -ne 0) { throw "csc failed ($LASTEXITCODE)" }
 & "$work\RumbleTest.exe"
 if ($LASTEXITCODE -ne 0) { throw "rumble checks failed ($LASTEXITCODE)" }

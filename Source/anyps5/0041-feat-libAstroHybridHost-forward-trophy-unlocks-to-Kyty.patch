@@ -1,0 +1,585 @@
+From 4b980900d20c74b470de0b06417a0f6f3dacd27a Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 01:29:43 -0300
+Subject: [PATCH] feat(libAstroHybridHost): forward trophy unlocks to Kyty (ABI
+ 1.6)
+
+Register a trophy store listener when Kyty asks for the host callbacks and keep each new unlock in a bounded, sequenced relay. Kyty reads it with fetch_trophy_unlock and finds the title's trophy package with trophy_package_path. Only fixed-size POD data crosses the module boundary; the store still saves every unlock before the listener runs.
+---
+ .../prx/libAstroHybridHost/CMakeLists.txt     |  10 +-
+ core/libs/prx/libAstroHybridHost/Export.cpp   |  58 ++++-
+ .../include/TrophyRelay.hpp                   |  58 +++++
+ .../libAstroHybridHost/tests/TrophyRelay.cpp  | 103 ++++++++
+ .../CMakeLists.txt                            |   9 +
+ .../tests/GuestNpTrophyUnsupportedStats.cpp   | 241 ++++++++++++++++++
+ 6 files changed, 475 insertions(+), 4 deletions(-)
+ create mode 100644 core/libs/prx/libAstroHybridHost/include/TrophyRelay.hpp
+ create mode 100644 core/libs/prx/libAstroHybridHost/tests/TrophyRelay.cpp
+ create mode 100644 core/libs/tests/GuestNpTrophyUnsupportedStats.cpp
+
+diff --git a/core/libs/prx/libAstroHybridHost/CMakeLists.txt b/core/libs/prx/libAstroHybridHost/CMakeLists.txt
+index 7a1da537a8..c79c989412 100644
+--- a/core/libs/prx/libAstroHybridHost/CMakeLists.txt
++++ b/core/libs/prx/libAstroHybridHost/CMakeLists.txt
+@@ -2,5 +2,13 @@ add_library(libAstroHybridHost SHARED EXCLUDE_FROM_ALL
+     ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp
+ )
+ target_include_directories(libAstroHybridHost PRIVATE ${LIBS_INCLUDE_DIR})
+-target_link_libraries(libAstroHybridHost PRIVATE libScePad)
++target_link_libraries(libAstroHybridHost PRIVATE libScePad libSceNpTrophy2)
+ configure_windows_unwind(libAstroHybridHost)
++
++add_test_executable(astrohybrid_host_trophy_relay_tests EXCLUDE_FROM_ALL tests/TrophyRelay.cpp)
++target_include_directories(astrohybrid_host_trophy_relay_tests PRIVATE ${LIBS_INCLUDE_DIR})
++configure_windows_unwind(astrohybrid_host_trophy_relay_tests)
++if(BUILD_TESTING)
++    set_target_properties(astrohybrid_host_trophy_relay_tests PROPERTIES EXCLUDE_FROM_ALL FALSE)
++    add_test(NAME astrohybrid_host_trophy_relay COMMAND astrohybrid_host_trophy_relay_tests)
++endif()
+diff --git a/core/libs/prx/libAstroHybridHost/Export.cpp b/core/libs/prx/libAstroHybridHost/Export.cpp
+index b5551727b0..4bada77cc2 100644
+--- a/core/libs/prx/libAstroHybridHost/Export.cpp
++++ b/core/libs/prx/libAstroHybridHost/Export.cpp
+@@ -4,8 +4,12 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstring>
++#include <exception>
++#include <filesystem>
+ #include <iterator>
+ #include <mutex>
++#include <system_error>
+ #include <vector>
+ #include "SceTypes.hpp"
+ #include "prx/libc/include/General.hpp"
+@@ -14,10 +18,12 @@
+ #include "prx/libkernel/Equeue/Equeue.hpp"
+ #include "prx/libScePad/include/PadState.hpp"
+ #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
++#include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
++#include "prx/libAstroHybridHost/include/TrophyRelay.hpp"
+ 
+ namespace {
+ 
+-constexpr std::uint32_t KytyGpuAbiVersion = (1u << 16u) | 5u;
++constexpr std::uint32_t KytyGpuAbiVersion = (1u << 16u) | 6u;
+ 
+ struct PadTouch {
+     std::uint16_t x;
+@@ -83,9 +89,11 @@ struct HostCallbacks {
+     void (*requestExit)(void* user, int code);
+     int (*fetchPadOutput)(void* user, int port, std::uint32_t* seen, PadOutput* out);
+     void (*publishPadMotion)(void* user, int port, const PadMotion* motion);
++    int (*fetchTrophyUnlock)(void* user, std::uint32_t* seen, AstroHybridHost::TrophyUnlock* out);
++    int (*trophyPackagePath)(void* user, std::uint32_t serviceLabel, char* path, std::uint32_t size);
+ };
+ 
+-static_assert(sizeof(HostCallbacks) == 104);
++static_assert(sizeof(HostCallbacks) == 120);
+ 
+ struct Registration {
+     KernelEqueue eq;
+@@ -237,7 +245,50 @@ int FetchPadOutput(void*, int port, std::uint32_t* seen, PadOutput* out) {
+     return 1;
+ }
+ 
+-const HostCallbacks g_callbacks{sizeof(HostCallbacks), KytyGpuAbiVersion, nullptr, Log, AddGpuEvent, DeleteGpuEvent, DeliverEvent, nullptr, nullptr, DonateGuestRange, PublishPad, RequestExit, FetchPadOutput, PublishPadMotion};
++// Never destroyed: the trophy store may call the listener until the process ends.
++AstroHybridHost::TrophyRelay& Trophies() {
++    static auto* relay = new AstroHybridHost::TrophyRelay();
++    return *relay;
++}
++
++void OnTrophyUnlocked(void*, const NpTrophy2Unlock& unlock) noexcept {
++    try {
++        Trophies().Push(unlock.userId, unlock.serviceLabel, unlock.trophyId, unlock.tick);
++    } catch (const std::exception& error) {
++        std::fprintf(stderr, "[astrohybrid] trophy %d was saved but not queued for its notification: %s\n", unlock.trophyId, error.what());
++    }
++}
++
++void ListenForTrophies() {
++    static std::once_flag once;
++    std::call_once(once, [] { NpTrophy2AddUnlockListener_nid_no_patch(OnTrophyUnlocked, nullptr); });
++}
++
++int FetchTrophyUnlock(void*, std::uint32_t* seen, AstroHybridHost::TrophyUnlock* out) {
++    return Trophies().Next(seen, out) ? 1 : 0;
++}
++
++// The host path of the title's trophyNN.ucp (UTF-8): its length, 0 when the file does not exist, -1
++// when it does not fit `size` bytes with its terminator.
++int TrophyPackagePath(void*, std::uint32_t serviceLabel, char* path, std::uint32_t size) {
++    if (path == nullptr || size == 0) return -1;
++    char guest[64];
++    std::snprintf(guest, sizeof(guest), "/app0/sce_sys/trophy2/trophy%02u.ucp", static_cast<unsigned>(serviceLabel));
++    try {
++        const auto host = ResolvePath_nid_no_patch(guest);
++        std::error_code error;
++        if (!std::filesystem::is_regular_file(host, error)) return 0;
++        const auto text = host.u8string();
++        if (text.size() >= size) return -1;
++        std::memcpy(path, text.data(), text.size());
++        path[text.size()] = '\0';
++        return static_cast<int>(text.size());
++    } catch (const std::exception&) {
++        return 0;
++    }
++}
++
++const HostCallbacks g_callbacks{sizeof(HostCallbacks), KytyGpuAbiVersion, nullptr, Log, AddGpuEvent, DeleteGpuEvent, DeliverEvent, nullptr, nullptr, DonateGuestRange, PublishPad, RequestExit, FetchPadOutput, PublishPadMotion, FetchTrophyUnlock, TrophyPackagePath};
+ 
+ float g_reportedToneMapPeak = 0.0f;
+ 
+@@ -246,6 +297,7 @@ float g_reportedToneMapPeak = 0.0f;
+ extern "C" {
+ 
+ const HostCallbacks* AstroHybridHostCallbacks_nid_no_patch() {
++    ListenForTrophies();
+     return &g_callbacks;
+ }
+ 
+diff --git a/core/libs/prx/libAstroHybridHost/include/TrophyRelay.hpp b/core/libs/prx/libAstroHybridHost/include/TrophyRelay.hpp
+new file mode 100644
+index 0000000000..60d9dbde9a
+--- /dev/null
++++ b/core/libs/prx/libAstroHybridHost/include/TrophyRelay.hpp
+@@ -0,0 +1,58 @@
++#ifndef CORE_LIBS_PRX_LIBASTROHYBRIDHOST_INCLUDE_TROPHYRELAY_HPP
++#define CORE_LIBS_PRX_LIBASTROHYBRIDHOST_INCLUDE_TROPHYRELAY_HPP
++
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <mutex>
++
++namespace AstroHybridHost {
++
++// KytyGpuTrophyUnlock of kytyGpuApi.h (ABI 1.6): Kyty is built by another compiler, so only this
++// fixed-size layout crosses the module boundary.
++struct TrophyUnlock {
++    std::uint32_t sequence;
++    std::int32_t userId;
++    std::uint32_t serviceLabel;
++    std::int32_t trophyId;
++    std::uint64_t tick;
++};
++
++static_assert(sizeof(TrophyUnlock) == 24);
++static_assert(offsetof(TrophyUnlock, tick) == 16);
++
++// New unlocks, kept for the renderer to read at its own pace. The game thread pushes from the
++// trophy store's listener; nothing here waits on the renderer, so a renderer that is missing or
++// late never holds an unlock back from being saved.
++class TrophyRelay {
++public:
++    static constexpr std::size_t Capacity = 1024;
++
++    void Push(std::int32_t userId, std::uint32_t serviceLabel, std::int32_t trophyId, std::uint64_t tick) {
++        std::lock_guard lock(mutex);
++        if (pending.size() == Capacity) pending.pop_front();
++        pending.push_back({next++, userId, serviceLabel, trophyId, tick});
++    }
++
++    // The oldest unlock after *seen: copies it, advances *seen and returns true.
++    bool Next(std::uint32_t* seen, TrophyUnlock* out) {
++        if (seen == nullptr || out == nullptr) return false;
++        std::lock_guard lock(mutex);
++        for (const auto& unlock : pending) {
++            if (unlock.sequence <= *seen) continue;
++            *out = unlock;
++            *seen = unlock.sequence;
++            return true;
++        }
++        return false;
++    }
++
++private:
++    std::mutex mutex;
++    std::deque<TrophyUnlock> pending;
++    std::uint32_t next = 1;
++};
++
++}
++
++#endif
+diff --git a/core/libs/prx/libAstroHybridHost/tests/TrophyRelay.cpp b/core/libs/prx/libAstroHybridHost/tests/TrophyRelay.cpp
+new file mode 100644
+index 0000000000..17ca1bab37
+--- /dev/null
++++ b/core/libs/prx/libAstroHybridHost/tests/TrophyRelay.cpp
+@@ -0,0 +1,103 @@
++#include "prx/libAstroHybridHost/include/TrophyRelay.hpp"
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <set>
++#include <thread>
++#include <vector>
++
++namespace {
++
++using AstroHybridHost::TrophyRelay;
++using AstroHybridHost::TrophyUnlock;
++
++void check(bool condition, const char* message) {
++    if (condition) return;
++    std::fprintf(stderr, "%s\n", message);
++    std::abort();
++}
++
++void keepsUnlocksUntilRead() {
++    TrophyRelay relay;
++    relay.Push(0x10000000, 0, 15, 63931758351176030ull);
++    relay.Push(0x10000000, 0, 0, 63931758351176031ull);
++    std::uint32_t seen = 0;
++    TrophyUnlock out{};
++    check(relay.Next(&seen, &out), "the first unlock is readable");
++    check(out.trophyId == 15 && out.sequence == 1 && seen == 1, "the first unlock comes first");
++    check(out.userId == 0x10000000 && out.serviceLabel == 0 && out.tick == 63931758351176030ull, "the unlock is copied as recorded");
++    check(relay.Next(&seen, &out), "the platinum is readable");
++    check(out.trophyId == 0 && seen == 2, "the platinum follows the trophy that completed it");
++    check(!relay.Next(&seen, &out), "nothing is read twice");
++    std::uint32_t late = 0;
++    check(relay.Next(&late, &out) && out.trophyId == 15, "a reader that starts late still sees every unlock");
++}
++
++void refusesNullArguments() {
++    TrophyRelay relay;
++    relay.Push(1, 0, 3, 1);
++    std::uint32_t seen = 0;
++    TrophyUnlock out{};
++    check(!relay.Next(nullptr, &out), "a null cursor is refused");
++    check(!relay.Next(&seen, nullptr), "a null output is refused");
++    check(seen == 0, "a refused read leaves the cursor");
++}
++
++void dropsOnlyBeyondCapacity() {
++    TrophyRelay relay;
++    for (std::size_t i = 0; i < TrophyRelay::Capacity + 5; ++i) relay.Push(1, 0, static_cast<std::int32_t>(i), i);
++    std::uint32_t seen = 0;
++    TrophyUnlock out{};
++    check(relay.Next(&seen, &out), "a full relay is readable");
++    check(out.trophyId == 5, "only the oldest entries beyond the capacity leave");
++    std::size_t count = 1;
++    while (relay.Next(&seen, &out)) ++count;
++    check(count == TrophyRelay::Capacity, "the relay keeps its capacity");
++}
++
++void concurrentWritersAndReader() {
++    TrophyRelay relay;
++    constexpr int Writers = 4;
++    constexpr int PerWriter = 200;
++    std::atomic<bool> done{false};
++    std::set<std::int32_t> received;
++    std::thread reader([&] {
++        std::uint32_t seen = 0;
++        TrophyUnlock out{};
++        std::uint32_t last = 0;
++        for (bool finished = false;;) {
++            if (relay.Next(&seen, &out)) {
++                check(out.sequence > last, "sequences only grow");
++                last = out.sequence;
++                received.insert(out.trophyId);
++            } else if (finished) {
++                break;
++            } else {
++                finished = done.load();
++            }
++        }
++    });
++    std::vector<std::thread> writers;
++    for (int w = 0; w < Writers; ++w) {
++        writers.emplace_back([&relay, w] {
++            for (int i = 0; i < PerWriter; ++i) relay.Push(1, 0, w * PerWriter + i, 0);
++        });
++    }
++    for (auto& writer : writers) writer.join();
++    done = true;
++    reader.join();
++    check(received.size() == static_cast<std::size_t>(Writers * PerWriter), "every concurrent unlock is read once");
++}
++
++}
++
++int main() {
++    keepsUnlocksUntilRead();
++    refusesNullArguments();
++    dropsOnlyBeyondCapacity();
++    concurrentWritersAndReader();
++    std::puts("astrohybrid host trophy relay tests passed");
++    return 0;
++}
+diff --git a/core/libs/prx/libSceNpUniversalDataSystem/CMakeLists.txt b/core/libs/prx/libSceNpUniversalDataSystem/CMakeLists.txt
+index b74a51652b..8eaf7c8119 100644
+--- a/core/libs/prx/libSceNpUniversalDataSystem/CMakeLists.txt
++++ b/core/libs/prx/libSceNpUniversalDataSystem/CMakeLists.txt
+@@ -65,6 +65,15 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_np_trophy_stats PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpUniversalDataSystem>")
+     endif()
++    add_test_executable(guest_np_trophy_unsupported_stats_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpTrophyUnsupportedStats.cpp)
++    target_include_directories(guest_np_trophy_unsupported_stats_tests PRIVATE ${LIBS_INCLUDE_DIR})
++    target_link_libraries(guest_np_trophy_unsupported_stats_tests PRIVATE libSceNpUniversalDataSystem libSceNpTrophy2 libc)
++    configure_windows_unwind(guest_np_trophy_unsupported_stats_tests)
++    add_test(NAME guest_np_trophy_unsupported_stats COMMAND guest_np_trophy_unsupported_stats_tests)
++    if(WIN32)
++        set_tests_properties(guest_np_trophy_unsupported_stats PROPERTIES ENVIRONMENT_MODIFICATION
++            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpUniversalDataSystem>")
++    endif()
+     add_test_executable(guest_np_uds_queries_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpUniversalDataSystemQueries.cpp)
+     target_include_directories(guest_np_uds_queries_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(guest_np_uds_queries_tests PRIVATE libSceNpUniversalDataSystem libc)
+diff --git a/core/libs/tests/GuestNpTrophyUnsupportedStats.cpp b/core/libs/tests/GuestNpTrophyUnsupportedStats.cpp
+new file mode 100644
+index 0000000000..a4abbd670e
+--- /dev/null
++++ b/core/libs/tests/GuestNpTrophyUnsupportedStats.cpp
+@@ -0,0 +1,241 @@
++#include "prx/libSceNpUniversalDataSystem/include/Api.hpp"
++#include "prx/libSceNpTrophy2/include/Api.hpp"
++#include "prx/libc/include/general/VabiMacros.hpp"
++#include "prx/libSceNpTrophy2/include/NpTrophy2Types.hpp"
++#include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <random>
++#include <string>
++#include <utility>
++#include <vector>
++#ifdef _WIN32
++#include <io.h>
++#else
++#include <unistd.h>
++#endif
++
++struct NpUniversalDataSystemEvent;
++struct NpUniversalDataSystemEventPropertyObject;
++
++static constexpr int InitialUser = 0x10000000;
++
++// The shape of a title whose trophies are earned by _UnlockTrophy events while the statistics behind them
++// use aggregations this port does not support (count, collection, eachLatest, enum, enumSet).
++static const char TropConf[] = R"({"defaultLanguage":"en-US","trophies":[
++    {"id":"0","grade":"P"},
++    {"id":"1","grade":"B","platinumTrophyId":"0","unlockCondition":{"udsStatId":"80","comparator":"ge","targetValue":"1","progressive":false}},
++    {"id":"2","grade":"S","platinumTrophyId":"0","unlockCondition":{"udsStatId":"81","comparator":"ge","targetValue":"1","progressive":false}},
++    {"id":"3","grade":"S","platinumTrophyId":"0","unlockCondition":{"udsStatId":"269","comparator":"ge","targetValue":"3","progressive":true}},
++    {"id":"4","grade":"B","groupId":"1","unlockCondition":{"udsStatId":"82","comparator":"ge","targetValue":"1","progressive":false}}
++]})";
++
++static const char TropMeta[] = R"({"metadata":{"titleMetadata":{"name":"Synthetic Game"},
++    "trophyMetadata":[{"id":"0","name":"All of them"},{"id":"1","name":"One"},{"id":"2","name":"Two"},{"id":"3","name":"Three bots"},{"id":"4","name":"Extra"}],
++    "groupMetadata":[{"id":"1","name":"Expansion"}]}})";
++
++static const char StatsDefinition[] = R"({"statDefinitionArray":[
++    {"statId":4,"dataType":"enumStatusSet","aggregation":"eachLatest"},
++    {"statId":5,"dataType":"enumSet","aggregation":"collection"},
++    {"statId":13,"dataType":"enum","aggregation":"latest"},
++    {"statId":14,"dataType":"enumSet","aggregation":"latest"},
++    {"statId":80,"dataType":"uint64","aggregation":"count","maxValue":"1"},
++    {"statId":81,"dataType":"uint64","aggregation":"count","maxValue":"1"},
++    {"statId":82,"dataType":"uint64","aggregation":"count","maxValue":"1"},
++    {"statId":269,"dataType":"uint64","aggregation":"latest","initialValue":"0"}]})";
++
++static const char StatsExtraction[] = R"({"statsExtractionRuleArray":[
++    {"condition":{"eventName":"_UnlockTrophy","property":{"path":"$._trophy_id","comparator":"==","value":"1"}},"action":{"output":{"statId":80}}},
++    {"condition":{"eventName":"_UnlockTrophy","property":{"path":"$._trophy_id","comparator":"==","value":"2"}},"action":{"output":{"statId":81}}},
++    {"condition":{"eventName":"_UnlockTrophy","property":{"path":"$._trophy_id","comparator":"==","value":"4"}},"action":{"output":{"statId":82}}},
++    {"condition":{"eventName":"_matchStart"},"action":{"input":"$._activityId","output":{"statId":5}}},
++    {"condition":{"eventName":"COUNT__BOTS"},"action":{"input":"$.counter","output":{"statId":269}}}]})";
++
++static void Require(bool value, const char* message) {
++    if (value) return;
++    std::fprintf(stderr, "%s\n", message);
++    std::abort();
++}
++
++static void PutBigEndian(std::string& data, std::size_t offset, std::uint64_t value, std::size_t size) {
++    for (std::size_t i = 0; i < size; ++i) data[offset + i] = static_cast<char>((value >> (8 * (size - 1 - i))) & 0xFF);
++}
++
++static std::string Ucp(const std::vector<std::pair<std::string, std::string>>& files) {
++    std::size_t offset = 0x60 + files.size() * 0x40;
++    std::size_t size = offset;
++    for (const auto& file : files) size += file.second.size();
++    std::string data(size, '\0');
++    PutBigEndian(data, 0, 0xB228C60A, 4);
++    PutBigEndian(data, 4, 1, 4);
++    PutBigEndian(data, 8, size, 8);
++    PutBigEndian(data, 0x10, files.size(), 4);
++    PutBigEndian(data, 0x14, 0x40, 4);
++    std::size_t entry = 0x60;
++    for (const auto& [name, contents] : files) {
++        data.replace(entry, name.size(), name);
++        PutBigEndian(data, entry + 0x20, offset, 8);
++        PutBigEndian(data, entry + 0x28, contents.size(), 8);
++        data.replace(offset, contents.size(), contents);
++        offset += contents.size();
++        entry += 0x40;
++    }
++    return data;
++}
++
++static void Write(const std::filesystem::path& path, const std::string& text) {
++    std::filesystem::create_directories(path.parent_path());
++    std::FILE* file = std::fopen(path.string().c_str(), "wb");
++    Require(file != nullptr, "a test file was not created");
++    const bool written = std::fwrite(text.data(), 1, text.size(), file) == text.size();
++    Require(std::fclose(file) == 0 && written, "a test file was not written");
++}
++
++static std::string Read(const char* path) {
++    std::string text;
++    std::FILE* file = std::fopen(path, "rb");
++    if (file == nullptr) return text;
++    char buffer[256];
++    for (std::size_t count; (count = std::fread(buffer, 1, sizeof(buffer), file)) != 0;) text.append(buffer, count);
++    std::fclose(file);
++    return text;
++}
++
++class StderrCapture {
++public:
++    StderrCapture() {
++        std::fflush(stderr);
++        file = std::tmpfile();
++        Require(file != nullptr, "cannot open a temporary file for stderr");
++#ifdef _WIN32
++        saved = _dup(_fileno(stderr));
++        Require(saved >= 0 && _dup2(_fileno(file), _fileno(stderr)) == 0, "cannot capture stderr");
++#else
++        saved = dup(fileno(stderr));
++        Require(saved >= 0 && dup2(fileno(file), fileno(stderr)) == fileno(stderr), "cannot capture stderr");
++#endif
++    }
++    std::string Finish() {
++        std::fflush(stderr);
++#ifdef _WIN32
++        _dup2(saved, _fileno(stderr));
++        _close(saved);
++#else
++        dup2(saved, fileno(stderr));
++        close(saved);
++#endif
++        std::rewind(file);
++        std::string text;
++        char buffer[4096];
++        for (std::size_t count; (count = std::fread(buffer, 1, sizeof(buffer), file)) != 0;) text.append(buffer, count);
++        std::fclose(file);
++        std::fwrite(text.data(), 1, text.size(), stderr);
++        return text;
++    }
++
++private:
++    std::FILE* file = nullptr;
++    int saved = -1;
++};
++
++struct UdsSession {
++    int context = 0;
++    int handle = 0;
++};
++
++static UdsSession OpenUds() {
++    UdsSession uds;
++    Require(sceNpUniversalDataSystemCreateContext(&uds.context, InitialUser, 0, 0) == 0, "UDS context was not created");
++    Require(sceNpUniversalDataSystemCreateHandle(&uds.handle) == 0, "UDS handle was not created");
++    Require(sceNpUniversalDataSystemRegisterContext(uds.context, uds.handle, 0) == 0, "UDS context was not registered");
++    return uds;
++}
++
++template <typename TSet>
++static void Post(const UdsSession& uds, const char* name, TSet set) {
++    NpUniversalDataSystemEventPropertyObject* properties = nullptr;
++    Require(sceNpUniversalDataSystemCreateEventPropertyObject(&properties) == 0, "property object was not created");
++    set(properties);
++    NpUniversalDataSystemEvent* event = nullptr;
++    Require(sceNpUniversalDataSystemCreateEvent(name, properties, &event, nullptr) == 0, "event was not created");
++    Require(sceNpUniversalDataSystemPostEvent(uds.context, uds.handle, event, 0) == 0, "event was not posted");
++    Require(sceNpUniversalDataSystemDestroyEvent(event) == 0, "event was not destroyed");
++    Require(sceNpUniversalDataSystemDestroyEventPropertyObject(properties) == 0, "property object was not destroyed");
++}
++
++static void PostUnlock(const UdsSession& uds, int trophyId) {
++    Post(uds, "_UnlockTrophy", [trophyId](NpUniversalDataSystemEventPropertyObject* properties) {
++        Require(sceNpUniversalDataSystemEventPropertyObjectSetInt32(properties, "_trophy_id", trophyId) == 0, "trophy id was not set");
++    });
++}
++
++static void PostBots(const UdsSession& uds, std::uint64_t counter) {
++    Post(uds, "COUNT__BOTS", [counter](NpUniversalDataSystemEventPropertyObject* properties) {
++        Require(sceNpUniversalDataSystemEventPropertyObjectSetUInt64(properties, "counter", counter) == 0, "counter was not set");
++    });
++}
++
++static bool Unlocked(int context, int trophyId) {
++    NpTrophy2Data data{};
++    Require(sceNpTrophy2GetTrophyInfo(context, 1, trophyId, nullptr, &data) == 0 && data.trophy_id == trophyId, "trophy info was not returned");
++    return data.unlocked;
++}
++
++struct Unlocks {
++    std::vector<std::int32_t> trophies;
++};
++
++static void Remember(void* context, const NpTrophy2Unlock& unlock) {
++    static_cast<Unlocks*>(context)->trophies.push_back(unlock.trophyId);
++}
++
++static void UnlockWithUnsupportedStats(Unlocks& unlocks) {
++    StderrCapture capture;
++    int context = 0;
++    Require(sceNpTrophy2CreateContext(&context, InitialUser, 0, 0) == 0, "trophy context was not created");
++    const auto uds = OpenUds();
++
++    PostUnlock(uds, 1);
++    PostUnlock(uds, 2);
++    Require(Unlocked(context, 1) && Unlocked(context, 2), "a direct _UnlockTrophy event did not unlock its trophy");
++    const auto log = capture.Finish();
++    for (const char* reported : {"stat 4 has aggregation \"eachLatest\"", "stat 5 has aggregation \"collection\"", "stat 13 has dataType \"enum\"",
++                                 "stat 14 has dataType \"enumSet\"", "stat 80 has aggregation \"count\"", "writes stat 80, which has no supported definition"}) {
++        Require(log.find(reported) != std::string::npos, "an unsupported statistic was not reported");
++    }
++    Require(Read("_trophy/268435456_0.stats.txt").empty(), "an unsupported statistic was stored");
++
++    PostUnlock(uds, 3);
++    Require(!Unlocked(context, 3), "a progressive trophy unlocked without its statistic");
++    PostBots(uds, 2);
++    Require(!Unlocked(context, 3) && Read("_trophy/268435456_0.stats.txt") == "269 2\n", "the supported statistic was not kept");
++    PostBots(uds, 3);
++    Require(Unlocked(context, 3), "a progressive trophy did not unlock through its supported statistic");
++    Require(Unlocked(context, 0) && !Unlocked(context, 4), "the platinum waited for a trophy that is not required, or the extra one unlocked early");
++    PostUnlock(uds, 4);
++    Require(Unlocked(context, 4), "the extra trophy did not unlock");
++    const std::vector<std::int32_t> expected{1, 2, 3, 0, 4};
++    Require(unlocks.trophies == expected, "the unlocks were not reported once each, in order, with the platinum after its last trophy");
++}
++
++int main() {
++    const auto previous = std::filesystem::current_path();
++    const auto root = std::filesystem::temp_directory_path() / ("anyps5-trophy-unsupported-stats-" + std::to_string(std::random_device{}()));
++    std::filesystem::create_directories(root);
++    std::filesystem::current_path(root);
++    Write("app0/sce_sys/param.json", R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
++    Write("app0/sce_sys/trophy2/trophy00.ucp", Ucp({{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMeta}}));
++    Write("app0/sce_sys/uds/uds00.ucp", Ucp({{"stats_definition.json", StatsDefinition}, {"stats_extraction.json", StatsExtraction}}));
++    Unlocks unlocks;
++    const auto listener = NpTrophy2AddUnlockListener_nid_no_patch(Remember, &unlocks);
++    UnlockWithUnsupportedStats(unlocks);
++    NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
++    std::filesystem::current_path(previous);
++    std::filesystem::remove_all(root);
++    std::puts("Trophy unsupported statistic tests passed");
++    return 0;
++}
+-- 
+2.49.0.windows.1
+

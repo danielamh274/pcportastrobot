@@ -1,0 +1,131 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="using:AstroHybrid.App.Avalonia.Views"
+             x:Class="AstroHybrid.App.Avalonia.Views.TrophiesView">
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="0,0,0,20">
+
+      <!-- Summary -->
+      <Border Classes="card">
+        <StackPanel>
+          <Grid ColumnDefinitions="*,Auto">
+            <StackPanel>
+              <TextBlock Text="Trophies" Classes="section" />
+              <TextBlock Text="Track your PlayStation trophies locally. No PSN account required." Classes="muted" Margin="0,4,0,0" />
+            </StackPanel>
+            <Button Grid.Column="1" Content="Refresh" Click="OnRefresh" VerticalAlignment="Top" />
+          </Grid>
+          <WrapPanel Margin="0,16,0,0">
+            <StackPanel Margin="0,0,32,8">
+              <TextBlock Text="Unlocked" Classes="muted" />
+              <TextBlock x:Name="UnlockedText" FontSize="22" FontWeight="SemiBold" />
+            </StackPanel>
+            <StackPanel Margin="0,0,32,8">
+              <TextBlock Text="Completion (by count)" Classes="muted" />
+              <TextBlock x:Name="PercentText" FontSize="22" FontWeight="SemiBold" />
+            </StackPanel>
+          </WrapPanel>
+          <ProgressBar x:Name="CompletionBar" Minimum="0" Maximum="100" Height="8" Margin="0,4,0,6" />
+          <TextBlock x:Name="WeightedText" Classes="muted" TextWrapping="Wrap" Margin="0,0,0,10" />
+          <WrapPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
+              <Path Data="{StaticResource IconTrophies}" Fill="#96D2F0" Width="16" Height="16" Stretch="Uniform" Margin="0,0,6,0" />
+              <TextBlock x:Name="PlatinumText" Classes="body" />
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
+              <Path Data="{StaticResource IconTrophies}" Fill="#DEB040" Width="16" Height="16" Stretch="Uniform" Margin="0,0,6,0" />
+              <TextBlock x:Name="GoldText" Classes="body" />
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
+              <Path Data="{StaticResource IconTrophies}" Fill="#BAC0CE" Width="16" Height="16" Stretch="Uniform" Margin="0,0,6,0" />
+              <TextBlock x:Name="SilverText" Classes="body" />
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Margin="0,0,22,6">
+              <Path Data="{StaticResource IconTrophies}" Fill="#C47C40" Width="16" Height="16" Stretch="Uniform" Margin="0,0,6,0" />
+              <TextBlock x:Name="BronzeText" Classes="body" />
+            </StackPanel>
+          </WrapPanel>
+          <TextBlock x:Name="MessageText" Classes="error" TextWrapping="Wrap" Margin="0,8,0,0" IsVisible="False" />
+        </StackPanel>
+      </Border>
+
+      <!-- List -->
+      <Border Classes="card">
+        <StackPanel>
+          <WrapPanel>
+            <TextBox x:Name="SearchBox" Width="260" Margin="0,0,10,8" Watermark="Search trophies" TextChanged="OnSearchChanged" />
+            <ComboBox x:Name="FilterBox" Width="170" Margin="0,0,10,8" SelectionChanged="OnQuerySelection" />
+            <ComboBox x:Name="SortBox" Width="190" Margin="0,0,0,8" SelectionChanged="OnQuerySelection" />
+          </WrapPanel>
+          <TextBlock x:Name="EmptyText" Classes="body" TextWrapping="Wrap" Margin="0,12,0,4" />
+          <ItemsControl x:Name="TrophyList">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate x:DataType="views:TrophyListItem">
+                <Border Background="#0FFFFFFF" BorderBrush="#18FFFFFF" BorderThickness="1" CornerRadius="10" Padding="10" Margin="0,6,0,0">
+                  <Grid ColumnDefinitions="56,*,Auto">
+                    <Border Width="56" Height="56" CornerRadius="8" Background="#121826" ClipToBounds="True" Opacity="{Binding Opacity}">
+                      <Panel>
+                        <Image Source="{Binding Icon}" Stretch="UniformToFill" IsVisible="{Binding HasIcon}" />
+                        <Path Data="{StaticResource IconTrophies}" Fill="{Binding GradeBrush}" Width="26" Height="26" Stretch="Uniform"
+                              IsVisible="{Binding !HasIcon}" />
+                      </Panel>
+                    </Border>
+                    <StackPanel Grid.Column="1" Margin="14,0,12,0" VerticalAlignment="Center">
+                      <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                      <TextBlock Text="{Binding Detail}" Classes="muted" TextWrapping="Wrap" Margin="0,2,0,0" />
+                      <Grid ColumnDefinitions="*,Auto" Margin="0,6,0,0" MaxWidth="340" HorizontalAlignment="Left" IsVisible="{Binding HasProgress}">
+                        <ProgressBar Minimum="0" Maximum="100" Value="{Binding Progress}" Height="6" MinWidth="200" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1" Text="{Binding ProgressText}" Classes="muted" Margin="8,0,0,0" />
+                      </Grid>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right">
+                      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Path Data="{StaticResource IconTrophies}" Fill="{Binding GradeBrush}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,5,0" />
+                        <TextBlock Text="{Binding Grade}" Foreground="{Binding GradeBrush}" FontWeight="SemiBold" />
+                      </StackPanel>
+                      <TextBlock Text="{Binding Status}" Classes="muted" HorizontalAlignment="Right" Margin="0,4,0,0" />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </StackPanel>
+      </Border>
+
+      <!-- Notifications -->
+      <Border Classes="card">
+        <StackPanel>
+          <Grid ColumnDefinitions="*,Auto">
+            <TextBlock Text="Trophy Notifications" Classes="section" />
+            <Button Grid.Column="1" Content="Restore Defaults" Click="OnRestoreDefaults"
+                    ToolTip.Tip="Notification settings only; trophy progress is never changed" />
+          </Grid>
+          <CheckBox x:Name="EnabledBox" Content="Show a notification when the game earns a trophy" Margin="0,10,0,0" IsCheckedChanged="OnSettingChecked" />
+          <Grid x:Name="SettingsGrid" ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="10" Margin="0,12,0,0">
+            <TextBlock Grid.Row="0" Text="Position" Classes="body" VerticalAlignment="Center" />
+            <ComboBox Grid.Row="0" Grid.Column="1" x:Name="PositionBox" Width="220" SelectionChanged="OnSettingSelected" />
+            <TextBlock Grid.Row="1" Text="Duration" Classes="body" VerticalAlignment="Center" />
+            <ComboBox Grid.Row="1" Grid.Column="1" x:Name="DurationBox" Width="220" SelectionChanged="OnSettingSelected" />
+            <TextBlock Grid.Row="2" Text="Size" Classes="body" VerticalAlignment="Center" />
+            <ComboBox Grid.Row="2" Grid.Column="1" x:Name="SizeBox" Width="220" SelectionChanged="OnSettingSelected" />
+            <TextBlock Grid.Row="3" Text="Sound" Classes="body" VerticalAlignment="Center" />
+            <CheckBox Grid.Row="3" Grid.Column="1" x:Name="SoundBox" Content="Play a chime" IsCheckedChanged="OnSettingChecked" />
+            <TextBlock Grid.Row="4" Text="Volume" Classes="body" VerticalAlignment="Center" />
+            <StackPanel Grid.Row="4" Grid.Column="1" x:Name="VolumePanel" Orientation="Horizontal" Spacing="10">
+              <Slider x:Name="VolumeSlider" Minimum="0" Maximum="100" TickFrequency="5" IsSnapToTickEnabled="True"
+                      SmallChange="5" LargeChange="10" Width="220" ValueChanged="OnVolumeChanged" />
+              <TextBlock x:Name="VolumeText" Classes="body" VerticalAlignment="Center" />
+            </StackPanel>
+          </Grid>
+          <StackPanel x:Name="PreviewPanel" Orientation="Horizontal" Spacing="10" Margin="0,16,0,0">
+            <ComboBox x:Name="PreviewBox" Width="150" />
+            <Button Content="Preview Notification" Click="OnPreview" />
+          </StackPanel>
+          <TextBlock Classes="muted" TextWrapping="Wrap" Margin="0,8,0,0"
+                     Text="The preview shows sample cards over this window with your settings and plays the chime. It never unlocks a trophy or changes your progress. Changes apply the next time the game starts." />
+        </StackPanel>
+      </Border>
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

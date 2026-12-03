@@ -9,7 +9,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using AstroHybrid.App.Models;
+using AstroHybrid.App.Services.Trophies;
 
 namespace AstroHybrid.App.Avalonia.Services;
 
@@ -61,20 +61,31 @@ public sealed class AppSettings
     public bool DrawPrep { get; set; } = true;
     public bool SkipIntro { get; set; }
 
-    // Gameplay cheats. Missing keys in an older settings file read as Off.
-    public int CheatJumpHeight { get; set; }
-    public int CheatInfiniteGlide { get; set; }
-    public int CheatInfiniteHealth { get; set; }
-    public int CheatMovementSpeed { get; set; }
-    public int CheatCoinMultiplier { get; set; }
+    // Trophies
+    public bool TrophyNotifications { get; set; } = TrophyNotificationOptions.DefaultEnabled;
+    public string TrophyNotificationPosition { get; set; } = TrophyNotificationOptions.DefaultPosition;
+    public int TrophyNotificationDuration { get; set; } = TrophyNotificationOptions.DefaultDuration;
+    public int TrophyNotificationSize { get; set; } = TrophyNotificationOptions.DefaultSize;
+    public bool TrophyNotificationSound { get; set; } = TrophyNotificationOptions.DefaultSound;
+    public int TrophyNotificationVolume { get; set; } = TrophyNotificationOptions.DefaultVolume;
 
-    public void NormalizeCheats()
+    public void NormalizeTrophyNotifications()
     {
-        CheatJumpHeight = CheatCatalog.Sanitize(CheatId.JumpHeight, CheatJumpHeight);
-        CheatInfiniteGlide = CheatCatalog.Sanitize(CheatId.InfiniteGlide, CheatInfiniteGlide);
-        CheatInfiniteHealth = CheatCatalog.Sanitize(CheatId.InfiniteHealth, CheatInfiniteHealth);
-        CheatMovementSpeed = CheatCatalog.Sanitize(CheatId.MovementSpeed, CheatMovementSpeed);
-        CheatCoinMultiplier = CheatCatalog.Sanitize(CheatId.CoinMultiplier, CheatCoinMultiplier);
+        TrophyNotificationPosition = TrophyNotificationOptions.NormalizePosition(TrophyNotificationPosition);
+        TrophyNotificationDuration = TrophyNotificationOptions.NormalizeDuration(TrophyNotificationDuration);
+        TrophyNotificationSize = TrophyNotificationOptions.NormalizeSize(TrophyNotificationSize);
+        TrophyNotificationVolume = TrophyNotificationOptions.NormalizeVolume(TrophyNotificationVolume);
+    }
+
+    // Notification settings only: trophy progress is never part of the launcher's settings.
+    public void ResetTrophyNotifications()
+    {
+        TrophyNotifications = TrophyNotificationOptions.DefaultEnabled;
+        TrophyNotificationPosition = TrophyNotificationOptions.DefaultPosition;
+        TrophyNotificationDuration = TrophyNotificationOptions.DefaultDuration;
+        TrophyNotificationSize = TrophyNotificationOptions.DefaultSize;
+        TrophyNotificationSound = TrophyNotificationOptions.DefaultSound;
+        TrophyNotificationVolume = TrophyNotificationOptions.DefaultVolume;
     }
 }
 
@@ -91,7 +102,7 @@ public sealed class AppSettingsStore
             if (File.Exists(ConfigFile))
             {
                 var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(ConfigFile)) ?? new AppSettings();
-                settings.NormalizeCheats();
+                settings.NormalizeTrophyNotifications();
                 return settings;
             }
         }
@@ -453,6 +464,14 @@ public sealed class Backend
         {
             arguments.Add("--priority");
             arguments.Add(settings.Priority);
+        }
+        foreach (var pair in TrophyNotificationOptions.Environment(settings.TrophyNotifications, settings.TrophyNotificationPosition,
+                     settings.TrophyNotificationDuration, settings.TrophyNotificationSize, settings.TrophyNotificationSound,
+                     settings.TrophyNotificationVolume))
+        {
+            arguments.Add("--env");
+            arguments.Add(pair.Key);
+            arguments.Add(pair.Value);
         }
         foreach (var pair in ParseEnv(settings.ExtraEnv))
         {

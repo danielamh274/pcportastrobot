@@ -121,7 +121,7 @@ namespace AstroHybrid.App.Views
                         LauncherPage.Home => (UserControl)new HomeView(),
                         LauncherPage.GraphicsSettings => new GraphicsSettingsView(),
                         LauncherPage.ControllerSettings => new ControllerSettingsView(),
-                        LauncherPage.CheatsSettings => new CheatsSettingsView(),
+                        LauncherPage.Trophies => new TrophiesView(),
                         LauncherPage.AdvancedSettings => new AdvancedSettingsView(),
                         LauncherPage.Installation => new InstallationView(),
                         _ => new HomeView()

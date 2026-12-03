@@ -30,6 +30,7 @@ namespace AstroHybrid.App.Services
             if (parsed != null)
             {
                 parsed.NormalizeRumble();
+                parsed.NormalizeTrophyNotifications();
                 _cachedSettings = parsed;
                 return _cachedSettings;
             }

@@ -25,6 +25,16 @@
     <Compile Include="../AstroHybrid.App/Services/RenderResolutionPatcher.cs" Link="Services/RenderResolutionPatcher.cs" />
   </ItemGroup>
 
+  <!-- Trophy package, progress and notification code shared with the Windows launcher. -->
+  <ItemGroup>
+    <Compile Include="..\AstroHybrid.App\Services\Trophies\TrophyCatalog.cs" Link="Shared\Trophies\TrophyCatalog.cs" />
+    <Compile Include="..\AstroHybrid.App\Services\Trophies\TrophyNotificationOptions.cs" Link="Shared\Trophies\TrophyNotificationOptions.cs" />
+    <Compile Include="..\AstroHybrid.App\Services\Trophies\TrophyNotifications.cs" Link="Shared\Trophies\TrophyNotifications.cs" />
+    <Compile Include="..\AstroHybrid.App\Services\Trophies\TrophyPackage.cs" Link="Shared\Trophies\TrophyPackage.cs" />
+    <Compile Include="..\AstroHybrid.App\Services\Trophies\TrophyProgress.cs" Link="Shared\Trophies\TrophyProgress.cs" />
+    <Compile Include="..\AstroHybrid.App\Services\Trophies\TrophySoundPlayer.cs" Link="Shared\Trophies\TrophySoundPlayer.cs" />
+  </ItemGroup>
+
   <!-- The Home badge shows the build commit. The shipped folder is not a git
        checkout, so the SHA is captured at build time next to the binary. -->
   <Target Name="WriteBuildInfo" AfterTargets="Build">
