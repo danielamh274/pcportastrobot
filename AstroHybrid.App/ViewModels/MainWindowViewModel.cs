@@ -63,7 +63,7 @@ namespace AstroHybrid.App.ViewModels
             _hardwareDetector = new HardwareDetector();
             _controllerDetector = new ControllerDetector();
             _launcherService = new LauncherService(rootDirectory);
-            _updateService = new UpdateService(rootDirectory);
+            _updateService = new UpdateService(rootDirectory, _settingsManager);
 
             _installationManager.StatusChanged += msg => StatusMessage = msg;
             _installationManager.ProgressChanged += pct => { /* could show progress */ };
@@ -363,12 +363,14 @@ namespace AstroHybrid.App.ViewModels
             // Auto-check for updates in background (after UI is responsive), never when launched by RecompLauncher
             if (Settings.AutoCheckUpdates && Environment.GetEnvironmentVariable("RECOMPLAUNCHER") != "1")
             {
-                _ = Task.Run(async () =>
-                {
-                    await Task.Delay(3000); // Small delay to let UI settle
-                    await _updateService?.CheckForUpdatesAsync(false);
-                });
+                _ = CheckForUpdatesAfterStartupAsync();
             }
+        }
+
+        private async Task CheckForUpdatesAfterStartupAsync()
+        {
+            await Task.Delay(3000); // Let the UI settle before checking.
+            await CheckForUpdatesAsync();
         }
 
         private async Task LaunchGameAsync()

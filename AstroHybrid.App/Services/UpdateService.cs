@@ -30,17 +30,22 @@ namespace AstroHybrid.App.Services
         public event Action<double, string>? DownloadProgressChanged;
         public event Action<string>? StatusChanged;
 
-        public UpdateService(string rootDirectory)
+        public UpdateService(string rootDirectory, SettingsManager settingsManager)
+            : this(rootDirectory, settingsManager, new HttpClient())
+        {
+        }
+
+        internal UpdateService(string rootDirectory, SettingsManager settingsManager, HttpClient httpClient)
         {
             _rootDirectory = rootDirectory;
-            _settingsManager = new SettingsManager(rootDirectory);
+            _settingsManager = settingsManager;
             _tempDirectory = Path.Combine(rootDirectory, "Build", "launcher", "temp");
             _backupDirectory = Path.Combine(rootDirectory, "Build", "launcher", "backup");
 
             Directory.CreateDirectory(_tempDirectory);
             Directory.CreateDirectory(_backupDirectory);
 
-            _httpClient = new HttpClient();
+            _httpClient = httpClient;
             _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
             _httpClient.Timeout = TimeSpan.FromMinutes(5);
         }
@@ -72,10 +77,8 @@ namespace AstroHybrid.App.Services
 
             try
             {
-                // Load settings to check ignored version and last check time
-                var settings = _settingsManager.Load();
-
                 var releases = await FetchReleasesAsync();
+                var settings = _settingsManager.Load();
 
                 // Find the latest non-prerelease release with a valid launcher asset
                 UpdateInfo? latestUpdate = null;
