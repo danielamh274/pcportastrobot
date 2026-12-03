@@ -1,0 +1,384 @@
+From 58468a7f5e39e25219cb472fe321eac560ca5dd0 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 17:30:08 -0300
+Subject: [PATCH] perf(memory): backport int22 lock-free tracker dirty queries
+ and dirty-region walk (KYTY_TRACKER_LOCKFREE_DIRTY, KYTY_TRACKER_DIRTY_WALK)
+
+---
+ src/graphics/host_gpu/memoryTracker.cpp       |  53 +++++++
+ src/graphics/host_gpu/memoryTracker.h         |  23 +++
+ src/graphics/host_gpu/regionManager.h         |  34 ++++-
+ .../host_gpu/renderer/cache/bufferCache.cpp   |   2 +
+ tests/MemoryTrackerTests.cpp                  | 134 ++++++++++++++++++
+ 5 files changed, 244 insertions(+), 2 deletions(-)
+
+diff --git a/src/graphics/host_gpu/memoryTracker.cpp b/src/graphics/host_gpu/memoryTracker.cpp
+index f8a7db6..62a02f9 100644
+--- a/src/graphics/host_gpu/memoryTracker.cpp
++++ b/src/graphics/host_gpu/memoryTracker.cpp
+@@ -2,6 +2,9 @@
+ 
+ #include "common/alignment.h"
+ #include "common/assert.h"
++#include "common/liveSwitch.h"
++
++#include <atomic>
+ 
+ namespace Libs::Graphics {
+ 
+@@ -216,8 +219,53 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
+ 	return ptr;
+ }
+ 
++namespace {
++
++// KYTY_TRACKER_LOCKFREE_DIRTY (live, default 0): MemoryTracker::SetLockFreeDirtyOwner.
++Live::Switch g_tracker_lockfree_dirty("KYTY_TRACKER_LOCKFREE_DIRTY", Live::ParseDefaultOff);
++// KYTY_TRACKER_DIRTY_WALK (live, default 0): skip clean regions in read-only ForEachUploadRange.
++Live::Switch g_tracker_dirty_walk("KYTY_TRACKER_DIRTY_WALK", Live::ParseDefaultOff);
++
++std::atomic<MemoryTracker::OwnerThreadFn> g_lockfree_owner {nullptr};
++std::atomic<int>                          g_lockfree_override {-1};
++std::atomic<int>                          g_dirty_walk_override {-1};
++
++bool LockFreeDirtyHere() noexcept {
++	const int override_val = g_lockfree_override.load(std::memory_order_relaxed);
++	const bool enabled     = override_val >= 0 ? override_val != 0 : g_tracker_lockfree_dirty.On();
++	if (!enabled) {
++		return false;
++	}
++	const auto is_owner = g_lockfree_owner.load(std::memory_order_acquire);
++	return is_owner != nullptr && is_owner();
++}
++
++} // namespace
++
++void MemoryTracker::SetLockFreeDirtyOwner(OwnerThreadFn is_owner) noexcept {
++	g_lockfree_owner.store(is_owner, std::memory_order_release);
++}
++
++void MemoryTracker::SetLockFreeDirtyForTests(int value) noexcept {
++	g_lockfree_override.store(value, std::memory_order_relaxed);
++}
++
++void MemoryTracker::SetDirtyWalk(int value) noexcept {
++	g_dirty_walk_override.store(value, std::memory_order_relaxed);
++}
++
++bool MemoryTracker::DirtyWalkEnabled() noexcept {
++	const int override_val = g_dirty_walk_override.load(std::memory_order_relaxed);
++	return override_val >= 0 ? override_val != 0 : g_tracker_dirty_walk.On();
++}
++
+ bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
+ 	CheckNotInUploadCallback();
++	if (LockFreeDirtyHere()) {
++		return Iterate<true>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
++			return manager->IsModifiedAcquire<DirtySource::Cpu>(offset, bytes);
++		});
++	}
+ 	return Iterate<true>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+ 		std::scoped_lock lock(manager->lock);
+ 		return manager->IsModified<DirtySource::Cpu>(offset, bytes);
+@@ -226,6 +274,11 @@ bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
+ 
+ bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
+ 	CheckNotInUploadCallback();
++	if (LockFreeDirtyHere()) {
++		return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
++			return manager->IsModifiedAcquire<DirtySource::Gpu>(offset, bytes);
++		});
++	}
+ 	return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+ 		std::scoped_lock lock(manager->lock);
+ 		return manager->IsModified<DirtySource::Gpu>(offset, bytes);
+diff --git a/src/graphics/host_gpu/memoryTracker.h b/src/graphics/host_gpu/memoryTracker.h
+index 83324d4..951df8d 100644
+--- a/src/graphics/host_gpu/memoryTracker.h
++++ b/src/graphics/host_gpu/memoryTracker.h
+@@ -28,6 +28,15 @@ public:
+ 
+ 	KYTY_CLASS_NO_COPY(MemoryTracker);
+ 
++	// KYTY_TRACKER_LOCKFREE_DIRTY=1 (live, default off; adapted from usa-ratt/KytyPS5-GT7
++	// ba83f1a64, mainline #1284): on the thread `is_owner` names (the GPU thread, which owns the
++	// GPU-dirty bits), IsRegionCpuModified and IsRegionGpuModified read the regions' published
++	// mirrors (RegionManager::IsModifiedAcquire) instead of taking their locks. Other threads lock
++	// as before. Set once by the buffer cache.
++	using OwnerThreadFn = bool (*)() noexcept;
++	static void SetLockFreeDirtyOwner(OwnerThreadFn is_owner) noexcept;
++	// Tests override KYTY_TRACKER_LOCKFREE_DIRTY (-1 returns to the live switch).
++	static void SetLockFreeDirtyForTests(int value) noexcept;
+ 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
+ 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+ 	// IsRegionCpuModified and IsRegionGpuModified of one range with each region lock taken once.
+@@ -203,6 +212,12 @@ private:
+ 	}
+ 
+ public:
++	// KYTY_TRACKER_DIRTY_WALK=1 (live, default off; adapted from Senaxx 6625a63ec via usa-ratt/
++	// KytyPS5-GT7): read-only uploads visit only the regions with CPU-dirty pages in the range
++	// (ForEachUploadRange). Tests set it; SetDirtyWalk(-1) returns to the live switch.
++	static void SetDirtyWalk(int value) noexcept;
++	[[nodiscard]] static bool DirtyWalkEnabled() noexcept;
++
+ 	// Fault policy knobs (constant after construction).
+ 	[[nodiscard]] const FaultPolicy& GetFaultPolicy() const noexcept { return m_fault_policy; }
+ 	// KYTY_FAULT_AHEAD_ADAPT (BufferCache): write faults use a fault-ahead window of at least this
+@@ -283,7 +298,15 @@ public:
+ 		const bool  keep_hot              = hot_aware && !is_written;
+ 		const auto  frame                 = Frame();
+ 		uint32_t    demoted               = 0;
++		// KYTY_TRACKER_DIRTY_WALK=1: a read-only upload skips, without their locks, the regions
++		// with no CPU-dirty page in the range: their collection below would find nothing and
++		// change nothing (a region created here starts CPU-dirty and is visited).
++		const bool dirty_walk = !is_written && DirtyWalkEnabled();
+ 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
++			if (dirty_walk && (!manager->AnyCpuModifiedRelaxed() ||
++			                   !manager->IsModifiedAcquire<DirtySource::Cpu>(offset, bytes))) {
++				return;
++			}
+ 			manager->lock.lock();
+ 			demoted += manager->CollectUpload(
+ 			    manager->GetCpuAddr() + offset, bytes, keep_hot, frame, m_hot_count,
+diff --git a/src/graphics/host_gpu/regionManager.h b/src/graphics/host_gpu/regionManager.h
+index 3633135..27a1a15 100644
+--- a/src/graphics/host_gpu/regionManager.h
++++ b/src/graphics/host_gpu/regionManager.h
+@@ -160,6 +160,28 @@ public:
+ 		});
+ 	}
+ 
++	// KYTY_TRACKER_DIRTY_WALK: whether any page of the region is CPU-dirty, without `lock`, from
++	// the count of non-zero CPU mirror words (published with the mirror, under `lock`, before any
++	// page it makes CPU-dirty becomes writable). False means an upload collection of any range of
++	// the region would find nothing (hot pages are always CPU-dirty).
++	[[nodiscard]] bool AnyCpuModifiedRelaxed() const noexcept {
++		return m_cpu_dirty_words.load(std::memory_order_acquire) != 0;
++	}
++
++	// IsModified without `lock` (KYTY_TRACKER_LOCKFREE_DIRTY): the mirror words, published with
++	// release stores under `lock` after every change of the bits, read with acquire loads. For the
++	// thread that owns the GPU-dirty bits (the GPU thread): other threads only set CPU-dirty bits,
++	// under the lock and before the pages become writable, so the answer is the one a locked query
++	// made a moment earlier would give.
++	template <DirtySource source>
++	[[nodiscard]] bool IsModifiedAcquire(uint64_t offset, uint64_t size) const noexcept {
++		const auto [start, end] = GetPageRange(m_cpu_addr + offset, size);
++		const auto& mirror      = source == DirtySource::Cpu ? m_cpu_mirror : m_gpu_mirror;
++		return RegionBits::AnyInRange(start, end, [&mirror](size_t word) {
++			return mirror[word].load(std::memory_order_acquire);
++		});
++	}
++
+ 	template <DirtySource source, bool enable>
+ 	void ChangeState(uint64_t vaddr, uint64_t size) {
+ 		const auto [start, end] = GetPageRange(vaddr, size);
+@@ -517,7 +539,7 @@ private:
+ 	// already equal their bits, and threads reading them keep their cache lines.
+ 	void PublishGpuMirror(size_t first = 0, size_t last = TRACKER_REGION_PAGES) noexcept {
+ 		for (size_t word = first / 64u; word < (last + 63u) / 64u; word++) {
+-			m_gpu_mirror[word].store(m_gpu_dirty.Word(word), std::memory_order_relaxed);
++			m_gpu_mirror[word].store(m_gpu_dirty.Word(word), std::memory_order_release);
+ 		}
+ 	}
+ 	// Callers hold `lock` (or construct), after changing the CPU-dirty bits of pages [first,
+@@ -525,9 +547,15 @@ private:
+ 	// (IsCpuModifiedRelaxed). Only the mirror words of those pages are stored, as above: a write
+ 	// fault no longer rewrites both mirror cache lines the GPU thread reads.
+ 	void PublishCpuMirror(size_t first = 0, size_t last = TRACKER_REGION_PAGES) noexcept {
++		uint32_t dirty_words = m_cpu_dirty_words.load(std::memory_order_relaxed);
+ 		for (size_t word = first / 64u; word < (last + 63u) / 64u; word++) {
+-			m_cpu_mirror[word].store(m_cpu_dirty.Word(word), std::memory_order_relaxed);
++			const uint64_t bits     = m_cpu_dirty.Word(word);
++			const uint64_t previous = m_cpu_mirror[word].load(std::memory_order_relaxed);
++			dirty_words += static_cast<uint32_t>(bits != 0);
++			dirty_words -= static_cast<uint32_t>(previous != 0);
++			m_cpu_mirror[word].store(bits, std::memory_order_release);
+ 		}
++		m_cpu_dirty_words.store(dirty_words, std::memory_order_release);
+ 	}
+ 
+ 	template <bool track, bool is_read>
+@@ -592,6 +620,8 @@ private:
+ 	// Lock-free copies of m_gpu_dirty and m_cpu_dirty (Publish*Mirror), on their own cache lines.
+ 	alignas(64) std::array<std::atomic<uint64_t>, RegionBits::Words> m_gpu_mirror {};
+ 	alignas(64) std::array<std::atomic<uint64_t>, RegionBits::Words> m_cpu_mirror {};
++	// Non-zero words of m_cpu_mirror (PublishCpuMirror, AnyCpuModifiedRelaxed).
++	std::atomic<uint32_t> m_cpu_dirty_words {0};
+ };
+ 
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index b8b4737..962d3e3 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -1513,6 +1513,8 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
+       m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
+       m_texture_cache(texture_cache) {
+ 	m_range_memo_verify = m_range_memo != nullptr ? RangeMemoVerifyMode() : 0;
++	// KYTY_TRACKER_LOCKFREE_DIRTY (memoryTracker.h): the GPU thread owns the GPU-dirty bits.
++	MemoryTracker::SetLockFreeDirtyOwner(&GuestGpu::IsGpuThread);
+ 	if (m_upload_dma != nullptr) {
+ 		g_write_drain_dma = m_upload_dma.get(); // KYTY_UPLOAD_DMA_WRITE_DRAIN
+ 	}
+diff --git a/tests/MemoryTrackerTests.cpp b/tests/MemoryTrackerTests.cpp
+index ba21e8c..25f8b9a 100644
+--- a/tests/MemoryTrackerTests.cpp
++++ b/tests/MemoryTrackerTests.cpp
+@@ -1,4 +1,5 @@
+ #include "common/hostException.h"
++#include "common/liveSwitch.h"
+ #include "common/virtualMemory.h"
+ #include "graphics/host_gpu/eagerReadbackPages.h"
+ #include "graphics/host_gpu/faultCost.h"
+@@ -2282,6 +2283,137 @@ void TestCrossRegionUpload() {
+   Release(memory);
+ }
+ 
++void TestDirtyRegionWalk() {
++  // KYTY_TRACKER_DIRTY_WALK: a read-only upload over three existing regions that starts and ends
++  // inside them, with dirty pages in the first and last region only: exactly the dirty pages inside
++  // the range upload, and one just past its end stays dirty. Run with the walk off and on; both
++  // must agree.
++  constexpr uint64_t region_size = Libs::Graphics::TRACKER_REGION_SIZE;
++  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
++  for (const int walk : {0, 1}) {
++    MemoryTracker::SetDirtyWalk(walk);
++    TrackerHarness harness;
++    auto &tracker = harness.tracker;
++    auto *memory = AllocateFixedGuestRange(region_size * 3, region_size);
++    const auto address = reinterpret_cast<uint64_t>(memory);
++    tracker.ForEachUploadRange(address, region_size * 3, false,
++                               [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
++    Check(!tracker.IsRegionCpuModified(address, region_size * 3),
++          "the first upload did not leave the three regions clean");
++
++    const auto begin = address + page_size * 3;
++    const auto end = address + region_size * 2 + page_size * 5;
++    tracker.MarkRegionAsCpuModified(address + page_size * 3, 16);
++    tracker.MarkRegionAsCpuModified(address + region_size * 2 + page_size * 4, 16);
++    tracker.MarkRegionAsCpuModified(address + region_size * 2 + page_size * 6, 16);
++    uint32_t ranges = 0;
++    bool first = false;
++    bool last = false;
++    tracker.ForEachUploadRange(
++        begin, end - begin, false,
++        [&](uint64_t upload_address, uint64_t upload_size) noexcept {
++          Check(upload_size == page_size, "a dirty page uploaded with the wrong size");
++          first |= upload_address == address + page_size * 3;
++          last |= upload_address == address + region_size * 2 + page_size * 4;
++          ranges++;
++        },
++        []() noexcept {});
++    Check(ranges == 2 && first && last,
++          "the dirty walk did not upload exactly the dirty pages inside the range");
++    Check(tracker.IsRegionCpuModified(address + region_size * 2 + page_size * 6, 16) &&
++              !tracker.IsRegionCpuModified(begin, end - begin),
++          "the dirty walk cleared a page outside the range or left one inside dirty");
++    // A clean range uploads nothing and stays clean.
++    ranges = 0;
++    tracker.ForEachUploadRange(
++        begin, end - begin, false,
++        [&](uint64_t, uint64_t) noexcept { ranges++; }, []() noexcept {});
++    Check(ranges == 0, "a clean read-only upload reported pages");
++
++    tracker.MarkRegionAsCpuModified(address, region_size * 3);
++    tracker.UntrackMemory(address, region_size * 3);
++    Release(memory);
++  }
++  MemoryTracker::SetDirtyWalk(-1);
++}
++
++void TestLockFreeDirtyQueries() {
++  constexpr uint64_t region_size = Libs::Graphics::TRACKER_REGION_SIZE;
++  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
++  static thread_local bool t_is_owner = false;
++  MemoryTracker::SetLockFreeDirtyOwner([]() noexcept { return t_is_owner; });
++
++  TrackerHarness harness;
++  auto &tracker = harness.tracker;
++  auto *memory = AllocateFixedGuestRange(region_size * 2, region_size);
++  const auto address = reinterpret_cast<uint64_t>(memory);
++
++  // Clean both regions, then mark one page GPU-dirty and one page CPU-dirty.
++  tracker.ForEachUploadRange(address, region_size * 2, false,
++                             [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
++  tracker.MarkRegionAsGpuModified(address + page_size, page_size);
++  tracker.MarkRegionAsCpuModified(address + region_size + page_size * 2, page_size);
++
++  // Verify live-switch toggling for both switches.
++  Live::Testing::StageText("KYTY_TRACKER_LOCKFREE_DIRTY=1\nKYTY_TRACKER_DIRTY_WALK=1\n");
++  Live::OnCpFlip();
++  Check(MemoryTracker::DirtyWalkEnabled(), "KYTY_TRACKER_DIRTY_WALK live switch did not enable");
++
++  t_is_owner = true;
++  Check(!tracker.IsRegionCpuModified(address, page_size * 4),
++        "lock-free CPU query reported clean region dirty");
++  Check(tracker.IsRegionGpuModified(address + page_size, page_size) &&
++            !tracker.IsRegionGpuModified(address, page_size),
++        "lock-free GPU query mismatch");
++  Check(tracker.IsRegionCpuModified(address + region_size + page_size * 2, page_size),
++        "lock-free CPU query missed dirty page");
++
++  // Prove the owner thread does NOT acquire manager->lock while another thread holds it during a
++  // written upload on the same region.
++  std::binary_semaphore upload_entered{0};
++  std::binary_semaphore finish_upload{0};
++  std::binary_semaphore query_finished{0};
++  std::atomic_bool lockfree_ok{false};
++  std::jthread holder([&] {
++    t_is_owner = false;
++    tracker.ForEachUploadRange(
++        address + region_size, page_size, true,
++        [](uint64_t, uint64_t) noexcept {},
++        [&]() noexcept {
++          upload_entered.release();
++          finish_upload.acquire();
++        });
++  });
++  upload_entered.acquire();
++  std::jthread owner_reader([&] {
++    t_is_owner = true;
++    const bool cpu_dirty =
++        tracker.IsRegionCpuModified(address + region_size + page_size * 2, page_size);
++    const bool gpu_dirty = tracker.IsRegionGpuModified(address + region_size, page_size);
++    lockfree_ok.store(cpu_dirty && !gpu_dirty, std::memory_order_relaxed);
++    query_finished.release();
++  });
++  const bool completed = query_finished.try_acquire_for(std::chrono::seconds(5));
++  finish_upload.release();
++  holder.join();
++  owner_reader.join();
++  Check(completed && lockfree_ok.load(std::memory_order_relaxed),
++        "lock-free dirty query blocked on region lock or read wrong mirror");
++
++  Live::Testing::StageText("KYTY_TRACKER_LOCKFREE_DIRTY=0\nKYTY_TRACKER_DIRTY_WALK=0\n");
++  Live::OnCpFlip();
++  Check(!MemoryTracker::DirtyWalkEnabled(), "KYTY_TRACKER_DIRTY_WALK live switch did not disable");
++
++  t_is_owner = false;
++  MemoryTracker::SetLockFreeDirtyOwner(nullptr);
++  MemoryTracker::SetLockFreeDirtyForTests(-1);
++  tracker.UnmarkRegionAsGpuModified(address + page_size, page_size);
++  tracker.UnmarkRegionAsGpuModified(address + region_size, page_size);
++  tracker.MarkRegionAsCpuModified(address, region_size * 2);
++  tracker.UntrackMemory(address, region_size * 2);
++  Release(memory);
++}
++
+ void TestConcurrentColdUploads() {
+   constexpr auto region_size = Libs::Graphics::TRACKER_REGION_SIZE;
+   constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+@@ -2987,6 +3119,8 @@ int main(int argc, char **argv) {
+   TestExactDirtyIntervalsSharingTrackerPage();
+   TestGpuDownloadProtectionMirrors();
+   TestCrossRegionUpload();
++  TestDirtyRegionWalk();
++  TestLockFreeDirtyQueries();
+   TestConcurrentColdUploads();
+   TestUploadDoesNotSerializeDisjointRegion();
+   TestDownloadDoesNotSerializeDisjointRegion();
+-- 
+2.56.1.windows.2
+
