@@ -1,0 +1,1085 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 00:19:16 -0300
+Subject: [PATCH] Backport int22 resource-precise dispatch hazards
+ (KYTY_GPU_HAZARD)
+
+AstroHybrid keeps KYTY_DISPATCH_OVERLAP=0 (error 321: an unordered consumer
+dispatch could wait on its producer and hold the whole GPU), so every pair of
+direct compute dispatches is separated by a compute -> compute barrier and the
+GPU drains between them even when the two touch disjoint memory.
+
+Backport KytyPS5 int22 (dd9f9901) KYTY_GPU_HAZARD: the command buffer keeps the
+guest address ranges (and, as a verify check, the host buffer/image ranges)
+that the dispatches of the current chain read and wrote. A dispatch with no
+RAW/WAR/WAW overlap against the chain skips its ShaderWriteHazard request and
+leaves the pending ShaderAccess dependency queued past itself (re-queued right
+after the dispatch), so every later command still sees the barrier it saw
+before. A dispatch that reads what the chain writes keeps its barrier, so a
+consumer waiting on its producer stays ordered. Dispatches whose accesses are
+not all in their bindings (address writes, DMA/BDA, GDS, emulated LDS,
+indirect buffer/image tables, BVH) never skip and end the chain.
+
+Live switch, default 0 (no change). 1 counts only, 2 skips with memory-only
+pending batches, 3 also records the dispatch's own image/buffer barriers and
+uploads alone before it, 4 keeps imprecise dispatches as poisoned chain links.
+KYTY_GPU_HAZARD_COUNT=1 prints a "GpuHazard 10s:" line with the decisions.
+
+Adapted to this tree: no bindless, runtime-image or ray-query bindings; the
+counters print their own line instead of the int22 live-line suffix.
+hazardTracker.h and tests/GpuHazardTests.cpp are unchanged from int22.
+---
+ CMakeLists.txt                                |   4 +
+ src/graphics/host_gpu/renderer/context.cpp    | 252 ++++++++++++++++++
+ .../host_gpu/renderer/hazardTracker.h         | 206 ++++++++++++++
+ src/graphics/host_gpu/renderer/render.h       |  63 ++++-
+ .../host_gpu/renderer/renderCompute.cpp       | 107 +++++++-
+ tests/GpuHazardTests.cpp                      | 223 ++++++++++++++++
+ 6 files changed, 853 insertions(+), 2 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/hazardTracker.h
+ create mode 100644 tests/GpuHazardTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..f24a9b4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -625,6 +625,10 @@ endfunction()
+ add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
+ add_kyty_full_emulator_test(null_texture_desc_tests "${KYTY_TESTS_DIR}/NullTextureDescTests.cpp")
+ add_kyty_full_emulator_test(sparse_residency_stress_tests "${KYTY_TESTS_DIR}/SparseResidencyStressTests.cpp")
++# KYTY_GPU_HAZARD: the dispatch hazard tracker and chain rules (hazardTracker.h, header only).
++add_executable(gpu_hazard_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/GpuHazardTests.cpp")
++target_link_libraries(gpu_hazard_tests Vulkan::Headers)
++target_include_directories(gpu_hazard_tests PRIVATE ${inc_headers})
+ 
+ add_executable(scalar_provenance_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/ScalarProvenanceTests.cpp"
+diff --git a/src/graphics/host_gpu/renderer/context.cpp b/src/graphics/host_gpu/renderer/context.cpp
+index cb883de..b269951 100644
+--- a/src/graphics/host_gpu/renderer/context.cpp
++++ b/src/graphics/host_gpu/renderer/context.cpp
+@@ -21,9 +21,13 @@
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <bit>
++#include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <string>
+ 
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+@@ -39,6 +43,76 @@ namespace Libs::Graphics {
+ static Live::Switch g_sink_routes("KYTY_CP_SINK_ROUTES", Live::ParseDefaultOn);
+ // KYTY_DISPATCH_OVERLAP (render.h DispatchOverlapEnabled): live; default on.
+ static Live::Switch g_dispatch_overlap("KYTY_DISPATCH_OVERLAP", Live::ParseDefaultOn);
++// KYTY_GPU_HAZARD / KYTY_GPU_HAZARD_COUNT (render.h GpuHazardMode): live; default 0.
++static Live::Switch g_gpu_hazard("KYTY_GPU_HAZARD", [](const char* value) -> int64_t {
++	return value != nullptr ? std::clamp<int64_t>(std::strtoll(value, nullptr, 10), 0, 4) : 0;
++});
++static Live::Switch g_gpu_hazard_count("KYTY_GPU_HAZARD_COUNT", Live::ParseDefaultOff);
++
++namespace HazCount {
++enum : uint32_t {
++	Disp,        // direct dispatches seen with KYTY_GPU_HAZARD != 0
++	Ovl,         // the dispatch-overlap chain already dropped the pending request
++	Impre,       // accesses not all in bindings
++	Inval,       // no intact chain (something else recorded since the last reset)
++	Raw,         // read-after-write overlap with the chain (guest ranges)
++	War,         // write-after-read
++	Waw,         // write-after-write
++	HostMis,     // guest ranges free, host ranges overlap (the verify count)
++	FreeEmpty,   // free, nothing pending
++	FreeMem,     // free, only ShaderAccess/guest memory dependencies pending
++	FreeSide,    // free, plus the dispatch's own image/buffer barriers or uploads
++	FreeForeign, // free, but other image/buffer barriers or uploads pending
++	FreeOther,   // free, but memory dependencies of other origins pending
++	Skips,       // the dispatch skipped (mode >= 2)
++	Flushes,     // batches recorded
++	Full,        // ... with a full ALL -> ALL memory dependency
++	Count
++};
++constexpr const char* Names[Count] = {"disp",   "ovl",    "impre",    "inval", "raw",    "war",
++                                      "waw",    "hostmis", "fempty",  "fmem",  "fside",  "fforeign",
++                                      "fother", "skip",   "flush",    "full"};
++std::atomic<uint64_t> g_values[Count] {};
++std::atomic<int64_t>  g_last_print_ns {0};
++
++inline void Add(uint32_t index, uint64_t amount = 1) {
++	g_values[index].fetch_add(amount, std::memory_order_relaxed);
++}
++
++// One "GpuHazard 10s:" line per ten seconds with the counters of the window (KYTY_GPU_HAZARD_COUNT).
++void MaybePrint() {
++	const auto now  = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                              std::chrono::steady_clock::now().time_since_epoch())
++                                              .count());
++	auto       last = g_last_print_ns.load(std::memory_order_relaxed);
++	if (last == 0) {
++		g_last_print_ns.store(now, std::memory_order_relaxed);
++		return;
++	}
++	if (now - last < 10'000'000'000ll ||
++	    !g_last_print_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
++		return;
++	}
++	std::string text = "GpuHazard 10s (mode " + std::to_string(g_gpu_hazard.Get()) + "):";
++	for (uint32_t i = 0; i < Count; i++) {
++		text += ' ';
++		text += Names[i];
++		text += ' ';
++		text += std::to_string(g_values[i].exchange(0, std::memory_order_relaxed));
++		text += i + 1 < Count ? "," : "\n";
++	}
++	std::fputs(text.c_str(), stdout);
++	std::fflush(stdout);
++}
++} // namespace HazCount
++
++int64_t GpuHazardMode() {
++	return BarrierBatchEnabled() ? g_gpu_hazard.Get() : 0;
++}
++
++bool GpuHazardCountEnabled() {
++	return g_gpu_hazard_count.On();
++}
+ 
+ // ------------------------------------------------------------------------------------------------
+ // Barrier batcher
+@@ -337,6 +411,11 @@ void CommandBuffer::ResetBarrierState() const {
+ 	m_internal_recording   = 0;
+ 	m_feedback_keep.reset();
+ 	m_overlap_open         = false;
++	// KYTY_GPU_HAZARD: commands of earlier submissions precede this buffer; no chain until a reset.
++	++m_haz_foreign;
++	m_haz_chain.Invalidate();
++	m_haz_stash_valid   = false;
++	m_haz_stash_origins = 0;
+ }
+ 
+ bool DispatchOverlapEnabled() {
+@@ -368,6 +447,152 @@ bool CommandBuffer::TakeDispatchOverlap(bool lds, bool take) const {
+ 	return true;
+ }
+ 
++template <typename Handle>
++static uint64_t HandleBits(Handle handle) {
++	return std::bit_cast<uint64_t>(static_cast<typename Handle::CType>(handle));
++}
++
++bool CommandBuffer::DecideDispatchHazard(const DispatchAccess& access, bool overlap) const {
++	const auto mode = GpuHazardMode();
++	if (mode == 0) {
++		return false;
++	}
++	const bool count = GpuHazardCountEnabled();
++	auto       note  = [count](uint32_t index) {
++		if (count) {
++			HazCount::Add(index);
++		}
++	};
++	if (count) {
++		HazCount::MaybePrint();
++	}
++	note(HazCount::Disp);
++	if (overlap) {
++		note(HazCount::Ovl);
++		return false;
++	}
++	if (!access.precise) {
++		note(HazCount::Impre);
++		return false;
++	}
++	if (!m_haz_chain.Intact(m_haz_foreign) || m_haz_chain.guest.Poisoned()) {
++		note(HazCount::Inval);
++		return false;
++	}
++	switch (m_haz_chain.guest.Check(access.guest)) {
++		case Hazard::Verdict::Raw: note(HazCount::Raw); return false;
++		case Hazard::Verdict::War: note(HazCount::War); return false;
++		case Hazard::Verdict::Waw: note(HazCount::Waw); return false;
++		case Hazard::Verdict::Free: break;
++	}
++	// Verify: the conservative host-range check of the same bindings (a mismatch keeps the barrier).
++	if (m_haz_chain.host.Check(access.host) != Hazard::Verdict::Free) {
++		note(HazCount::HostMis);
++		return false;
++	}
++	if (m_pending.Empty()) {
++		note(HazCount::FreeEmpty);
++		if (mode < 2) {
++			return false;
++		}
++		note(HazCount::Skips);
++		return true;
++	}
++	constexpr uint32_t Allowed = OriginBit(BarrierOrigin::ShaderAccess) | OriginBit(BarrierOrigin::Guest) |
++	                             OriginBit(BarrierOrigin::ShaderWriteHazard);
++	if (m_pending.has_memory && (m_pending.memory_origins & ~Allowed) != 0) {
++		note(HazCount::FreeOther);
++		return false;
++	}
++	const bool side = !m_pending.images.empty() || !m_pending.buffers.empty() || !m_pending.uploads.empty();
++	auto       own  = [&access](uint64_t handle) {
++		return std::ranges::find(access.handles, handle) != access.handles.end();
++	};
++	if (side) {
++		bool foreign = false;
++		for (const auto& barrier: m_pending.images) {
++			foreign |= !own(HandleBits(barrier.image));
++		}
++		for (const auto& barrier: m_pending.buffers) {
++			foreign |= !own(HandleBits(barrier.buffer));
++		}
++		uint32_t destinations = 0;
++		for (size_t i = 0; i < m_pending.uploads.size(); i++) {
++			const auto destination = m_pending.uploads[i].destination;
++			foreign |= !own(HandleBits(destination));
++			bool seen = false;
++			for (size_t j = 0; j < i; j++) {
++				seen |= m_pending.uploads[j].destination == destination;
++			}
++			destinations += seen ? 0u : 1u;
++		}
++		// More destinations make RecordPendingUploads merge the post-copy barrier into the memory
++		// dependency, which the dispatch needs before it.
++		if (foreign || destinations > 8) {
++			note(HazCount::FreeForeign);
++			return false;
++		}
++		note(HazCount::FreeSide);
++		if (mode < 3) {
++			return false;
++		}
++	} else {
++		note(HazCount::FreeMem);
++		if (mode < 2) {
++			return false;
++		}
++	}
++	// Take the memory dependency off the batch; NoteHazardDispatch re-queues it after the dispatch.
++	if (m_pending.has_memory) {
++		if (m_haz_stash_valid) {
++			m_haz_stash.srcStageMask |= m_pending.memory.srcStageMask;
++			m_haz_stash.srcAccessMask |= m_pending.memory.srcAccessMask;
++			m_haz_stash.dstStageMask |= m_pending.memory.dstStageMask;
++			m_haz_stash.dstAccessMask |= m_pending.memory.dstAccessMask;
++		} else {
++			m_haz_stash = m_pending.memory;
++		}
++		m_haz_stash_valid = true;
++		m_haz_stash_origins |= m_pending.memory_origins;
++		m_pending.origins &= ~m_pending.memory_origins;
++		m_pending.memory         = vk::MemoryBarrier2 {};
++		m_pending.has_memory     = false;
++		m_pending.memory_origins = 0;
++	}
++	if (side) {
++		// The dispatch's own transitions, buffer barriers and uploads, each complete in itself, before it.
++		FlushBarriersImpl(true);
++	}
++	note(HazCount::Skips);
++	return true;
++}
++
++void CommandBuffer::NoteHazardDispatch(const DispatchAccess& access) const {
++	if (const auto mode = GpuHazardMode(); mode != 0) {
++		m_haz_chain.NoteDispatch(m_haz_foreign - 1, m_haz_foreign, access.precise, access.guest, access.host,
++		                         mode >= 4);
++	} else if (m_haz_chain.valid) {
++		m_haz_chain.Invalidate();
++	}
++	if (m_haz_stash_valid) {
++		// The memory dependency taken off before the dispatch, queued again after it: every later
++		// command sees it as it would have (it also covers the dispatch, which recorded no barrier).
++		if (m_pending.has_memory) {
++			m_pending.memory.srcStageMask |= m_haz_stash.srcStageMask;
++			m_pending.memory.srcAccessMask |= m_haz_stash.srcAccessMask;
++			m_pending.memory.dstStageMask |= m_haz_stash.dstStageMask;
++			m_pending.memory.dstAccessMask |= m_haz_stash.dstAccessMask;
++		} else {
++			m_pending.memory     = m_haz_stash;
++			m_pending.has_memory = true;
++		}
++		m_pending.origins |= m_haz_stash_origins;
++		m_pending.memory_origins |= m_haz_stash_origins;
++		m_haz_stash_valid   = false;
++		m_haz_stash_origins = 0;
++	}
++}
++
+ void CommandBuffer::NoteFeedbackKeep(const vk::ImageMemoryBarrier2& ordering) const {
+ 	EXIT_IF(!BarrierBatchEnabled() || !m_rendering);
+ 	m_feedback_keep = ordering;
+@@ -415,6 +640,7 @@ void CommandBuffer::RequestMemoryBarrier(vk::PipelineStageFlags2 src_stages,
+ 		m_pending.has_memory = true;
+ 	}
+ 	m_pending.origins |= OriginBit(origin);
++	m_pending.memory_origins |= OriginBit(origin);
+ 	CountOriginRequest(origin);
+ }
+ 
+@@ -587,6 +813,7 @@ void CommandBuffer::RecordPendingUploads() const {
+ 			m_pending.memory.dstAccessMask = post_dst_access;
+ 			m_pending.has_memory           = true;
+ 		}
++		m_pending.memory_origins |= OriginBit(BarrierOrigin::Upload);
+ 	} else {
+ 		for (auto& barrier: destinations) {
+ 			barrier.srcStageMask  = post_src_stage;
+@@ -601,6 +828,10 @@ void CommandBuffer::RecordPendingUploads() const {
+ }
+ 
+ void CommandBuffer::FlushBarriers() const {
++	FlushBarriersImpl(false);
++}
++
++void CommandBuffer::FlushBarriersImpl(bool side_own) const {
+ 	if (m_pending.Empty()) {
+ 		return;
+ 	}
+@@ -615,6 +846,7 @@ void CommandBuffer::FlushBarriers() const {
+ 		// is entered, so the end is attributed to the site whose command needed the flush.
+ 		EndRendering();
+ 	}
++	const bool side = !m_pending.uploads.empty() || !m_pending.images.empty() || !m_pending.buffers.empty();
+ 	if (!m_pending.uploads.empty()) {
+ 		RecordPendingUploads();
+ 	}
+@@ -648,6 +880,25 @@ void CommandBuffer::FlushBarriers() const {
+ 	StateSink().pipelineBarrier2(dependency);
+ 	--m_internal_recording;
+ 
++	// KYTY_GPU_HAZARD: the chain restarts at a barrier that orders everything (or the chain's
++	// dispatches) before later compute accesses; other recorded barriers end it.
++	if (GpuHazardMode() != 0) {
++		const auto& memory = m_pending.memory;
++		m_haz_chain.OnFlush(m_haz_foreign, m_pending.has_memory,
++		                    static_cast<VkPipelineStageFlags2>(memory.srcStageMask),
++		                    static_cast<VkAccessFlags2>(memory.srcAccessMask),
++		                    static_cast<VkPipelineStageFlags2>(memory.dstStageMask),
++		                    static_cast<VkAccessFlags2>(memory.dstAccessMask), side && !side_own);
++	} else if (m_haz_chain.valid) {
++		m_haz_chain.Invalidate();
++	}
++	if (GpuHazardCountEnabled()) {
++		HazCount::Add(HazCount::Flushes);
++		if (m_pending.has_memory && IsFullBarrier(m_pending.memory)) {
++			HazCount::Add(HazCount::Full);
++		}
++	}
++
+ 	m_last_memory_valid = m_pending.has_memory;
+ 	if (m_pending.has_memory) {
+ 		m_last_memory = m_pending.memory;
+@@ -693,6 +944,7 @@ bool CommandBuffer::CanSinkDrawWrites() const {
+ void CommandBuffer::NoteDrawRecorded() const {
+ 	m_recorded_since_flush = true;
+ 	m_overlap_open         = false;
++	++m_haz_foreign;
+ 	if (!(m_draw_scope && m_draw_safe && m_rendering && m_epoch_instance == m_rendering_serial)) {
+ 		m_epoch_clean = false;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/hazardTracker.h b/src/graphics/host_gpu/renderer/hazardTracker.h
+new file mode 100644
+index 0000000..6294782
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/hazardTracker.h
+@@ -0,0 +1,206 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_HAZARDTRACKER_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_HAZARDTRACKER_H_
++
++#include <vulkan/vulkan_core.h>
++
++#include <cstdint>
++#include <span>
++#include <vector>
++
++// KYTY_GPU_HAZARD (render.h GpuHazardMode): resource-precise hazards between guest dispatches.
++//
++// A "chain" is the dispatches recorded in one command buffer since the last barrier that ordered
++// everything earlier before later compute shader accesses (ChainReset below), with nothing else
++// recorded in between. The tracker holds the byte ranges those dispatches read and wrote. A later
++// dispatch whose ranges have no read-after-write, write-after-read or write-after-write overlap with
++// the chain needs no barrier against it: everything recorded before the chain is ordered against it
++// by the barrier that started the chain, and the chain's dispatches touched none of its memory.
++//
++// Ranges live in "spaces": space 0 is guest addresses (every guest buffer and image binding, so two
++// resources over one guest memory range - a buffer and an image, two images, a joined buffer - are
++// compared by their memory, not by their handles); any other space is a host resource handle (the
++// VkBuffer / VkImage) with host byte offsets, the conservative check the verify counters use.
++namespace Libs::Graphics::Hazard {
++
++struct Range {
++	uint64_t space = 0; // 0: guest address space; else a host resource handle
++	uint64_t lo    = 0; // first byte
++	uint64_t hi    = 0; // one past the last byte (hi > lo)
++	bool     write = false;
++};
++
++enum class Verdict : uint8_t { Free = 0, Raw = 1, War = 2, Waw = 3 };
++
++[[nodiscard]] constexpr bool Overlap(const Range& a, const Range& b) noexcept {
++	return a.space == b.space && a.lo < b.hi && b.lo < a.hi;
++}
++
++class Tracker {
++public:
++	// The chain may hold at most this many ranges; Add() beyond it poisons the tracker (every later
++	// Check() is a hazard until Reset()).
++	static constexpr size_t Capacity = 1024;
++
++	void Reset() noexcept {
++		m_ranges.clear();
++		m_poisoned = false;
++	}
++	[[nodiscard]] bool   Empty() const noexcept { return m_ranges.empty() && !m_poisoned; }
++	[[nodiscard]] size_t Size() const noexcept { return m_ranges.size(); }
++	[[nodiscard]] bool   Poisoned() const noexcept { return m_poisoned; }
++	// Every later Check() is a hazard until Reset() (accesses not known).
++	void Poison() noexcept {
++		m_ranges.clear();
++		m_poisoned = true;
++	}
++
++	// The first hazard of `access` against the chain, in the order RAW, WAW, WAR; Free when none.
++	[[nodiscard]] Verdict Check(std::span<const Range> access) const noexcept {
++		if (m_poisoned) {
++			return Verdict::Raw;
++		}
++		Verdict result = Verdict::Free;
++		for (const auto& a: access) {
++			for (const auto& c: m_ranges) {
++				if (!Overlap(a, c)) {
++					continue;
++				}
++				if (c.write && !a.write) {
++					return Verdict::Raw;
++				}
++				if (c.write && a.write) {
++					result = Verdict::Waw;
++				} else if (a.write && result == Verdict::Free) {
++					result = Verdict::War;
++				}
++			}
++		}
++		return result;
++	}
++
++	void Add(std::span<const Range> access) {
++		if (m_poisoned) {
++			return;
++		}
++		if (m_ranges.size() + access.size() > Capacity) {
++			m_ranges.clear();
++			m_poisoned = true;
++			return;
++		}
++		m_ranges.insert(m_ranges.end(), access.begin(), access.end());
++	}
++
++private:
++	std::vector<Range> m_ranges;
++	bool               m_poisoned = false;
++};
++
++// Barrier scopes (synchronization2 bit values) that reset a chain when a batch with this memory
++// dependency is recorded.
++//  - Full: the first scope is every stage with every write made available, the second scope covers
++//    compute shader reads and writes: everything recorded before is ordered against every later
++//    dispatch. Starts a chain whatever came before.
++//  - Compute: the first scope covers compute shader stages and shader writes, the second compute
++//    shader reads and writes. Orders the chain's dispatches before every later dispatch, so it
++//    restarts a chain that is valid (nothing but its dispatches since the last Full reset).
++namespace Scope {
++constexpr uint64_t AllCommands   = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++constexpr uint64_t ComputeShader = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++constexpr uint64_t MemoryRead    = VK_ACCESS_2_MEMORY_READ_BIT;
++constexpr uint64_t MemoryWrite   = VK_ACCESS_2_MEMORY_WRITE_BIT;
++constexpr uint64_t ShaderRead    = VK_ACCESS_2_SHADER_READ_BIT;
++constexpr uint64_t ShaderWrite   = VK_ACCESS_2_SHADER_WRITE_BIT;
++constexpr uint64_t StorageRead   = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
++constexpr uint64_t StorageWrite  = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
++constexpr uint64_t SampledRead   = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
++} // namespace Scope
++
++// Second scope reaches compute shader reads and writes (every kind).
++[[nodiscard]] constexpr bool ReachesComputeAccess(uint64_t dst_stages, uint64_t dst_access) noexcept {
++	using namespace Scope;
++	const bool stage = (dst_stages & (AllCommands | ComputeShader)) != 0;
++	const bool reads = (dst_access & (MemoryRead | ShaderRead)) != 0 ||
++	                   ((dst_access & StorageRead) != 0 && (dst_access & SampledRead) != 0);
++	const bool writes = (dst_access & (MemoryWrite | ShaderWrite)) != 0;
++	return stage && reads && writes;
++}
++
++enum class Reset : uint8_t { None = 0, Compute = 1, Full = 2 };
++
++[[nodiscard]] constexpr Reset ChainReset(uint64_t src_stages, uint64_t src_access, uint64_t dst_stages,
++                                         uint64_t dst_access) noexcept {
++	using namespace Scope;
++	if (!ReachesComputeAccess(dst_stages, dst_access)) {
++		return Reset::None;
++	}
++	if ((src_stages & AllCommands) != 0 && (src_access & MemoryWrite) != 0) {
++		return Reset::Full;
++	}
++	if ((src_stages & (AllCommands | ComputeShader)) != 0 && (src_access & (MemoryWrite | ShaderWrite)) != 0) {
++		return Reset::Compute;
++	}
++	return Reset::None;
++}
++
++// The chain state of one command buffer.
++//  - valid: a Full reset happened since the buffer began and everything recorded since the last
++//    reset is the chain's dispatches (Note()).
++//  - The caller bumps `foreign` for every recorded command that is not a chain dispatch.
++struct Chain {
++	Tracker  guest;
++	Tracker  host;
++	bool     valid  = false;
++	uint64_t serial = 0; // `foreign` value at the last reset or chain dispatch
++
++	void Invalidate() noexcept {
++		valid = false;
++		guest.Reset();
++		host.Reset();
++	}
++	// A batch was recorded: its memory dependency (`has_memory`), and whether it also recorded
++	// image/buffer barriers or upload copies (`side`) that are not known to concern only the next
++	// dispatch's own bindings (those invalidate the chain unless the memory dependency resets it).
++	void OnFlush(uint64_t foreign, bool has_memory, uint64_t src_stages, uint64_t src_access,
++	             uint64_t dst_stages, uint64_t dst_access, bool side) noexcept {
++		const auto reset = has_memory ? ChainReset(src_stages, src_access, dst_stages, dst_access) : Reset::None;
++		const bool intact = valid && foreign == serial;
++		if (reset == Reset::Full || (reset == Reset::Compute && intact)) {
++			guest.Reset();
++			host.Reset();
++			valid  = true;
++			serial = foreign;
++			return;
++		}
++		if (!intact || side) {
++			Invalidate();
++		}
++	}
++	// Whether the chain can be compared against: valid and nothing else recorded since.
++	[[nodiscard]] bool Intact(uint64_t foreign) const noexcept { return valid && foreign == serial; }
++	// A dispatch was recorded as the only command since the chain state at `before` (the `foreign`
++	// value just before the dispatch command, after its batch flush).
++	// An imprecise dispatch (accesses not all known) keeps the chain valid but poisoned: no later
++	// dispatch can pass it, yet a ShaderAccess flush after it (Compute reset) orders it like any chain
++	// dispatch and starts a clean chain.
++	// keep_poisoned false: an imprecise dispatch invalidates the chain instead (KYTY_GPU_HAZARD 1-3).
++	void NoteDispatch(uint64_t before, uint64_t after, bool precise, std::span<const Range> guest_access,
++	                  std::span<const Range> host_access, bool keep_poisoned = true) {
++		if (!valid || before != serial || after != before + 1 || (!precise && !keep_poisoned)) {
++			Invalidate();
++			return;
++		}
++		if (!precise) {
++			guest.Poison();
++			host.Poison();
++			serial = after;
++			return;
++		}
++		guest.Add(guest_access);
++		host.Add(host_access);
++		serial = after;
++	}
++};
++
++} // namespace Libs::Graphics::Hazard
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_HAZARDTRACKER_H_
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 616078d..aaf2987 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -8,6 +8,7 @@
+ #include "graphics/host_gpu/queueSubmission.h"
+ #include "graphics/host_gpu/renderer/commandStream.h"
+ #include "graphics/host_gpu/renderer/drawPrep/drawRun.h"
++#include "graphics/host_gpu/renderer/hazardTracker.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptorSetReuse.h"
+ #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+@@ -217,6 +218,30 @@ struct DrawAutoArgs {
+ // Indirect dispatches keep their barriers (their argument barrier serializes them anyway).
+ // KYTY_DISPATCH_OVERLAP=0 restores the barrier pair between every two dispatches.
+ [[nodiscard]] bool DispatchOverlapEnabled();
++// KYTY_GPU_HAZARD (live, default 0; hazardTracker.h; backport of KytyPS5 int22): resource-precise
++// hazards between guest direct dispatches. The command buffer keeps the guest address ranges (and, as
++// a conservative second check, the host buffer/image byte ranges) every dispatch of the current chain
++// read and wrote; a chain starts at a recorded barrier that orders everything earlier before later
++// compute shader accesses and ends at the first command recorded that is not a chain dispatch (a draw,
++// a copy, a helper, an indirect dispatch, upload copies, image/buffer barriers not of the dispatch's
++// own resources). A dispatch with no RAW/WAR/WAW overlap against the chain, in both checks, then skips
++// its ShaderWriteHazard request and keeps the chain's pending ShaderAccess (and any guest global
++// barrier queued since) pending past itself instead of recording it before itself: they are re-queued
++// right after the dispatch, so every later command sees exactly the barrier it saw before. Dispatches
++// whose accesses are not all in bindings (address writes, DMA/BDA, GDS, emulated LDS, indirect buffer
++// or image tables, ray tracing) never skip and end the chain. Unlike KYTY_DISPATCH_OVERLAP, a dispatch
++// that reads what an earlier one of the chain writes (a consumer waiting on a producer) always keeps
++// its barrier.
++//   0: off. 1: track and count only (no change in what is recorded). 2: skip when the pending batch
++//   is memory dependencies of ShaderAccess/guest origin only (or empty). 3: as 2, and also when
++//   image/buffer barriers or upload copies of the dispatch's own resources are pending: those are
++//   recorded alone (without the memory dependency) before the dispatch.
++//   4: as 3, and a dispatch with untracked accesses (imprecise; all its accesses are compute shader
++//   accesses) keeps the chain valid but poisoned instead of ending it: nothing passes it, but the
++//   ShaderAccess flush after it (compute -> all commands) restarts a clean chain.
++// KYTY_GPU_HAZARD_COUNT=1 (live, default 0): a "GpuHazard 10s:" line with the decision counters.
++[[nodiscard]] int64_t GpuHazardMode();
++[[nodiscard]] bool    GpuHazardCountEnabled();
+ 
+ // Attribution of batched barrier requests (gpuOpProfiler site of the recorded batch).
+ enum class BarrierOrigin : uint32_t {
+@@ -311,6 +336,27 @@ public:
+ 	// returns true and 	ake is set, the pending request was dropped: the caller skips its
+ 	// ShaderWriteHazard request and keeps its own ShaderAccess request after the dispatch.
+ 	[[nodiscard]] bool TakeDispatchOverlap(bool lds, bool take) const;
++	// KYTY_GPU_HAZARD (see GpuHazardMode()). A direct dispatch's accesses: guest ranges (space 0)
++	// and host ranges (space = resource handle); precise = every access is in these.
++	struct DispatchAccess {
++		std::vector<Hazard::Range> guest;
++		std::vector<Hazard::Range> host;
++		std::vector<uint64_t>      handles; // host buffers and images of the bindings
++		bool                       precise = true;
++		void Clear() {
++			guest.clear();
++			host.clear();
++			handles.clear();
++			precise = true;
++		}
++	};
++	// After TakeDispatchOverlap and before the dispatch's own barrier requests: true when the
++	// dispatch must skip its ShaderWriteHazard request (the pending batch was then taken off: its
++	// memory dependency is re-queued by NoteHazardDispatch after the dispatch). overlap: the overlap
++	// chain already dropped the pending request.
++	[[nodiscard]] bool DecideDispatchHazard(const DispatchAccess& access, bool overlap) const;
++	// Right after the dispatch command was recorded.
++	void NoteHazardDispatch(const DispatchAccess& access) const;
+ 	// Whether anything is pending, and whether queued upload copies are (RequestUploadCopy).
+ 	[[nodiscard]] bool HasPendingBarriers() const noexcept { return !m_pending.Empty(); }
+ 	[[nodiscard]] bool HasPendingUploads() const noexcept { return !m_pending.uploads.empty(); }
+@@ -439,6 +485,7 @@ private:
+ 		std::vector<PendingUpload>  uploads;
+ 		std::vector<vk::BufferCopy> upload_regions;
+ 		uint32_t                              origins = 0; // bit per BarrierOrigin
++		uint32_t                              memory_origins = 0; // origins of the memory requests
+ 
+ 		[[nodiscard]] bool Empty() const {
+ 			return !has_memory && images.empty() && buffers.empty() && uploads.empty();
+@@ -450,7 +497,8 @@ private:
+ 			buffers.clear();
+ 			uploads.clear();
+ 			upload_regions.clear();
+-			origins = 0;
++			origins        = 0;
++			memory_origins = 0;
+ 		}
+ 	};
+ 	// Records the queued upload copies behind one barrier and queues their post-copy barriers.
+@@ -460,7 +508,11 @@ private:
+ 		m_recorded_since_flush = true;
+ 		m_epoch_clean          = false;
+ 		m_overlap_open         = false;
++		++m_haz_foreign;
+ 	}
++	// FlushBarriers' recording with the KYTY_GPU_HAZARD bookkeeping; side_own: the batch's
++	// image/buffer barriers and uploads concern only the next dispatch's own resources.
++	void FlushBarriersImpl(bool side_own) const;
+ 	[[nodiscard]] bool CanSinkPending() const;
+ 	[[nodiscard]] bool CanSinkDrawWrites() const;
+ 	void               NoteDrawRecorded() const;
+@@ -524,6 +576,15 @@ private:
+ 	// KYTY_DISPATCH_OVERLAP: NoteGuestDispatch() since anything else happened (TakeDispatchOverlap).
+ 	mutable bool m_overlap_open = false;
+ 	mutable bool m_overlap_lds  = false;
++	// KYTY_GPU_HAZARD: m_haz_foreign counts recorded commands that are not batches (every
++	// NoteForeignCommand, draw and Begin); the chain compares it to tell whether only its dispatches
++	// were recorded since its reset. The stash holds the memory dependency a skipping dispatch took off
++	// the batch (DecideDispatchHazard) until NoteHazardDispatch queues it again.
++	mutable uint64_t           m_haz_foreign = 0;
++	mutable Hazard::Chain      m_haz_chain;
++	mutable vk::MemoryBarrier2 m_haz_stash;
++	mutable bool               m_haz_stash_valid   = false;
++	mutable uint32_t           m_haz_stash_origins = 0;
+ 
+ 	// KYTY_CP_RECORDER: the scheduler's recorder and its encoder (null when off), and whether a
+ 	// direct window is open (the CP records natively after a drain; see Sink()).
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 94444cc..ce51121 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -39,6 +39,7 @@
+ #include <tuple>
+ #include <array>
+ #include <atomic>
++#include <bit>
+ #include <chrono>
+ #include <cinttypes>
+ #include <cmath>
+@@ -100,6 +101,95 @@ static void CountDispatchOverlap(bool unordered, bool enabled) {
+ 	PrintDispatchOverlap(enabled);
+ }
+ 
++// KYTY_GPU_HAZARD (render.h): what a direct dispatch reads and writes, from its committed bindings.
++// Guest ranges: each buffer binding's guest range (written if the program writes that buffer), each
++// image binding's guest data, stencil and metadata ranges (written for storage writes). Host ranges:
++// each buffer binding's host buffer byte range and each image's whole host image. Anything the
++// program can reach outside its bindings makes the access imprecise. (KytyPS5 int22, without the
++// bindless, runtime-image and ray-query cases that this tree does not have.) The MipStats binding is
++// the emulator's own LOD counter buffer, only updated atomically by shaders, and the fault buffer
++// comes only with uses_dma, which is imprecise already.
++static void CollectDispatchAccess(TextureCache& textures, const ShaderStageRuntime& stage,
++                                  const PreparedBindings& bindings, CommandBuffer::DispatchAccess& out) {
++	out.Clear();
++	const auto& program = *stage.program;
++	const auto& info    = program.info;
++	if (program.has_address_writes || info.uses_dma || info.bda_writes || info.uses_bvh ||
++	    bindings.shared_memory.buffer != nullptr || bindings.gds.buffer != nullptr ||
++	    bindings.buffer_sources.size() != info.buffers.size() ||
++	    bindings.buffers.size() != info.buffers.size() || bindings.images.size() != info.images.size() ||
++	    ShaderRecompiler::IR::FindBinding(program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::Gds) !=
++	        nullptr) {
++		out.precise = false;
++		return;
++	}
++	auto bits = [](auto handle) {
++		return std::bit_cast<uint64_t>(static_cast<typename decltype(handle)::CType>(handle));
++	};
++	for (uint32_t i = 0; i < info.buffers.size(); i++) {
++		const auto& resource = info.buffers[i];
++		if (resource.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
++		    !resource.indirect_resources.empty()) {
++			out.precise = false;
++			return;
++		}
++		const auto& source = bindings.buffer_sources[i];
++		const auto& host   = bindings.buffers[i];
++		if (source.address == 0 || source.size == 0 || host.buffer == nullptr) {
++			continue;
++		}
++		const bool write = resource.written || resource.atomic;
++		out.guest.push_back({0, source.address, source.address + source.size, write});
++		const auto handle = bits(host.buffer);
++		const auto end    = host.range == VK_WHOLE_SIZE ? UINT64_MAX : host.offset + host.range;
++		out.host.push_back({handle, host.offset, end, write});
++		out.handles.push_back(handle);
++	}
++	for (uint32_t i = 0; i < info.images.size(); i++) {
++		const auto& resource = info.images[i];
++		if (!resource.indirect_resources.empty() ||
++		    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage) {
++			out.precise = false;
++			return;
++		}
++		const auto& binding = bindings.images[i];
++		if (binding.image_view == nullptr) {
++			continue;
++		}
++		auto* image = textures.TryGetImage(binding.image_id);
++		if (image == nullptr || !image->backing.image) {
++			// A null-image fallback (no guest memory) or an image the binding no longer names.
++			if (resource.written) {
++				out.precise = false;
++				return;
++			}
++			continue;
++		}
++		const bool write = (resource.written || resource.atomic) &&
++		                   resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
++		const bool any_write = resource.written || resource.atomic;
++		if (any_write && !write) {
++			out.precise = false; // a write through a non-storage class: not modelled
++			return;
++		}
++		auto add = [&](const GuestRange& range) {
++			if (range.size != 0) {
++				out.guest.push_back({0, range.address, range.address + range.size, write});
++			}
++		};
++		add(image->info.data);
++		if (image->info.HasStencil()) {
++			add(image->info.stencil);
++		}
++		if (image->info.HasMetadata()) {
++			add(image->info.metadata.range);
++		}
++		const auto handle = bits(image->backing.image);
++		out.host.push_back({handle, 0, UINT64_MAX, write});
++		out.handles.push_back(handle);
++	}
++}
++
+ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
+                                  GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
+ 	for (uint32_t i = 0; i < sources.size(); ++i) {
+@@ -579,7 +669,19 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	const bool overlap_enabled = DispatchOverlapEnabled();
+ 	const bool overlap         = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
+ 	CountDispatchOverlap(overlap, overlap_enabled);
+-	if (has_storage_writes && !(overlap && overlap_enabled)) {
++	// KYTY_GPU_HAZARD (render.h): no barrier against the chain when no range of this dispatch
++	// overlaps a range the chain wrote (or reads one it writes).
++	static thread_local CommandBuffer::DispatchAccess hazard_access;
++	const bool hazard_on   = GpuHazardMode() != 0;
++	bool       hazard_skip = false;
++	if (hazard_on) {
++		CollectDispatchAccess(m_context.GetTextureCache(), input_info.stage, bindings, hazard_access);
++		if (no_overlap) {
++			hazard_access.precise = false; // emulated LDS, BDA-write settles
++		}
++		hazard_skip = buffer.DecideDispatchHazard(hazard_access, overlap && overlap_enabled);
++	}
++	if (has_storage_writes && !(overlap && overlap_enabled) && !hazard_skip) {
+ 		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
+ 		// while allowing the queue to execute asynchronously.
+ 		ShaderWriteHazardBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
+@@ -671,6 +773,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	} else {
+ 		buffer.Sink().dispatch(thread_group_x, thread_group_y, thread_group_z);
+ 	}
++	if (hazard_on) {
++		buffer.NoteHazardDispatch(hazard_access);
++	}
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+ 
+ 	// The removed host fence also ordered read-only dispatches before later writers.
+diff --git a/tests/GpuHazardTests.cpp b/tests/GpuHazardTests.cpp
+new file mode 100644
+index 0000000..7fb2f52
+--- /dev/null
++++ b/tests/GpuHazardTests.cpp
+@@ -0,0 +1,223 @@
++#include "graphics/host_gpu/renderer/hazardTracker.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++using namespace Libs::Graphics::Hazard;
++
++static void Check(bool value, const char* message) {
++	if (!value) {
++		std::fprintf(stderr, "FAILED: %s\n", message);
++		std::exit(1);
++	}
++}
++
++static Range G(uint64_t lo, uint64_t hi, bool write) {
++	return {0, lo, hi, write};
++}
++
++static Range H(uint64_t handle, uint64_t lo, uint64_t hi, bool write) {
++	return {handle, lo, hi, write};
++}
++
++static Verdict CheckOne(const Tracker& tracker, Range range) {
++	return tracker.Check(std::span<const Range>(&range, 1));
++}
++
++static void AddOne(Tracker& tracker, Range range) {
++	tracker.Add(std::span<const Range>(&range, 1));
++}
++
++// The masks the renderer queues (shaderResourceBarrier.cpp, graphicsRun.cpp, renderDraw.cpp).
++constexpr uint64_t AllCommands = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++constexpr uint64_t Compute     = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++constexpr uint64_t AllGraphics = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
++constexpr uint64_t Transfer    = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
++constexpr uint64_t DrawIndirect = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
++constexpr uint64_t MemRead     = VK_ACCESS_2_MEMORY_READ_BIT;
++constexpr uint64_t MemWrite    = VK_ACCESS_2_MEMORY_WRITE_BIT;
++constexpr uint64_t ShRead      = VK_ACCESS_2_SHADER_READ_BIT;
++constexpr uint64_t ShWrite     = VK_ACCESS_2_SHADER_WRITE_BIT;
++constexpr uint64_t XferWrite   = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++constexpr uint64_t IndRead     = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
++
++static void TestOverlaps() {
++	Tracker t;
++	Check(t.Empty(), "a new tracker is empty");
++	AddOne(t, G(0x1000, 0x2000, true));  // chain wrote [0x1000, 0x2000)
++	AddOne(t, G(0x8000, 0x9000, false)); // chain read [0x8000, 0x9000)
++	Check(CheckOne(t, G(0x1800, 0x1900, false)) == Verdict::Raw, "read inside a written range is RAW");
++	Check(CheckOne(t, G(0x0, 0x1001, false)) == Verdict::Raw, "read overlapping the first written byte is RAW");
++	Check(CheckOne(t, G(0x1fff, 0x3000, true)) == Verdict::Waw, "write overlapping the last written byte is WAW");
++	Check(CheckOne(t, G(0x8800, 0x8801, true)) == Verdict::War, "write inside a read range is WAR");
++	Check(CheckOne(t, G(0x8000, 0x9000, false)) == Verdict::Free, "read after read is free");
++	Check(CheckOne(t, G(0x2000, 0x8000, true)) == Verdict::Free, "ranges that only touch are free");
++	Check(CheckOne(t, G(0x0, 0x1000, true)) == Verdict::Free, "a range ending at the written start is free");
++	// One access with several ranges: the RAW wins over a WAR found first.
++	const std::vector<Range> both {G(0x8000, 0x8100, true), G(0x1000, 0x1100, false)};
++	Check(t.Check(both) == Verdict::Raw, "RAW reported before WAR");
++	const std::vector<Range> ww {G(0x8000, 0x8100, true), G(0x1000, 0x1100, true)};
++	Check(t.Check(ww) == Verdict::Waw, "WAW reported before WAR");
++	t.Reset();
++	Check(t.Empty() && CheckOne(t, G(0x1000, 0x2000, true)) == Verdict::Free, "reset forgets the chain");
++}
++
++static void TestAliasing() {
++	// A dispatch writes a storage buffer over guest [0x10000, 0x20000) (host buffer 7); the next one
++	// samples an image whose guest data lies inside it (host image 9). The host handles differ, so
++	// only the guest space sees the read-after-write.
++	Tracker guest;
++	Tracker host;
++	AddOne(guest, G(0x10000, 0x20000, true));
++	AddOne(host, H(7, 0x400, 0x10400, true));
++	Check(CheckOne(guest, G(0x18000, 0x19000, false)) == Verdict::Raw, "image over written buffer memory: RAW");
++	Check(CheckOne(host, H(9, 0, UINT64_MAX, false)) == Verdict::Free, "host check alone misses the alias");
++	// Two images over one memory range (different handles): an image write against an image read.
++	Tracker images;
++	AddOne(images, G(0x50000, 0x60000, false));
++	Check(CheckOne(images, G(0x5f000, 0x70000, true)) == Verdict::War, "second image writing read memory: WAR");
++	// One host buffer holding two disjoint guest ranges (a joined buffer): the guest ranges decide,
++	// the host check of the same bytes agrees, and different host offsets in one buffer are free.
++	Tracker joined_guest;
++	Tracker joined_host;
++	AddOne(joined_guest, G(0x1000, 0x2000, true));
++	AddOne(joined_host, H(5, 0x0, 0x1000, true));
++	Check(CheckOne(joined_guest, G(0x3000, 0x4000, true)) == Verdict::Free, "disjoint guest ranges of one buffer");
++	Check(CheckOne(joined_host, H(5, 0x2000, 0x3000, true)) == Verdict::Free, "disjoint host ranges of one buffer");
++	Check(CheckOne(joined_host, H(5, 0x800, 0x900, false)) == Verdict::Raw, "same host bytes: RAW");
++	// Spaces never compare across: a host range at guest-looking offsets is not a guest range.
++	Check(!Overlap(G(0x1000, 0x2000, true), H(0x1000, 0x1000, 0x2000, true)), "spaces are separate");
++	// A whole image (host range 0..max) against a later binding of the same image.
++	Tracker whole;
++	AddOne(whole, H(11, 0, UINT64_MAX, true));
++	Check(CheckOne(whole, H(11, 0, UINT64_MAX, false)) == Verdict::Raw, "same host image written then read");
++	Check(CheckOne(whole, H(12, 0, UINT64_MAX, true)) == Verdict::Free, "another host image");
++}
++
++static void TestIndirectArguments() {
++	// Indirect argument records are reads of their guest range: a chain dispatch that wrote the
++	// records conflicts, one that wrote next to them does not.
++	Tracker t;
++	AddOne(t, G(0x40000, 0x40100, true)); // culling output: draw records
++	Check(CheckOne(t, G(0x40020, 0x40034, false)) == Verdict::Raw, "args inside written records: RAW");
++	Check(CheckOne(t, G(0x40100, 0x40114, false)) == Verdict::Free, "args after the written records: free");
++	Check(CheckOne(t, G(0x3fff0, 0x40000, false)) == Verdict::Free, "args before the written records: free");
++}
++
++static void TestCapacity() {
++	Tracker t;
++	std::vector<Range> many(Tracker::Capacity, G(0x0, 0x1, false));
++	for (size_t i = 0; i < many.size(); i++) {
++		many[i] = G(i * 16, i * 16 + 8, false);
++	}
++	t.Add(many);
++	Check(!t.Poisoned() && t.Size() == Tracker::Capacity, "exactly the capacity fits");
++	AddOne(t, G(0x100000, 0x100008, false));
++	Check(t.Poisoned(), "past the capacity the tracker is poisoned");
++	Check(CheckOne(t, G(0x900000, 0x900008, false)) != Verdict::Free, "a poisoned tracker reports a hazard");
++	t.Reset();
++	Check(!t.Poisoned() && t.Empty(), "reset clears the poison");
++}
++
++static void TestChainReset() {
++	// ShaderAccess (after a dispatch): compute -> all commands, shader read|write -> memory read|write.
++	Check(ChainReset(Compute, ShRead | ShWrite, AllCommands, MemRead | MemWrite) == Reset::Compute,
++	      "ShaderAccess restarts an intact chain");
++	// ShaderWriteHazard (before a writing dispatch): all -> compute, memory -> shader.
++	Check(ChainReset(AllCommands, MemRead | MemWrite, Compute, ShRead | ShWrite) == Reset::Full,
++	      "ShaderWriteHazard is a full reset for compute");
++	// Their union (the batch.mixed barrier at a dispatch) and a guest global barrier.
++	Check(ChainReset(AllCommands | Compute, MemRead | MemWrite | ShRead | ShWrite, AllCommands | Compute,
++	                 MemRead | MemWrite | ShRead | ShWrite) == Reset::Full,
++	      "the merged dispatch barrier is a full reset");
++	Check(ChainReset(AllCommands, MemWrite, AllCommands, MemRead | MemWrite) == Reset::Full, "guest barrier");
++	// Indirect argument barrier: never reaches compute shader accesses.
++	Check(ChainReset(AllGraphics | Compute | Transfer, ShWrite | XferWrite, DrawIndirect, IndRead) == Reset::None,
++	      "the indirect argument barrier does not reset");
++	// Upload post barrier (transfer -> all): does not cover compute writes made available.
++	Check(ChainReset(Transfer, XferWrite, AllCommands, MemRead | MemWrite) == Reset::None,
++	      "an upload post barrier does not reset");
++	// A read-only second scope does not order a later write after the chain's writes being visible
++	// to it... it is still an execution dependency, but the reset demands read and write access.
++	Check(ChainReset(AllCommands, MemWrite, AllCommands, MemRead) == Reset::None, "second scope must allow writes");
++	Check(ChainReset(AllGraphics, ShWrite, AllCommands, MemRead | MemWrite) == Reset::None,
++	      "a graphics-only first scope does not reset");
++}
++
++static void TestChain() {
++	Chain c;
++	uint64_t foreign = 0;
++	const std::vector<Range> a_guest {G(0x1000, 0x2000, true)};
++	const std::vector<Range> a_host {H(3, 0, 0x1000, true)};
++	Check(!c.Intact(foreign), "no chain before a reset");
++	// A dispatch before any reset: stays invalid.
++	c.NoteDispatch(foreign, foreign + 1, true, a_guest, a_host);
++	foreign++;
++	Check(!c.Intact(foreign), "a dispatch alone does not start a chain");
++	// A compute-only reset without an intact chain does nothing.
++	c.OnFlush(foreign, true, Compute, ShRead | ShWrite, AllCommands, MemRead | MemWrite, false);
++	Check(!c.Intact(foreign), "ShaderAccess cannot start a chain");
++	// A full reset starts it.
++	c.OnFlush(foreign, true, AllCommands, MemRead | MemWrite, Compute, ShRead | ShWrite, false);
++	Check(c.Intact(foreign) && c.guest.Empty(), "a full reset starts an empty chain");
++	// The dispatch command (Sink() bumps the foreign count once).
++	c.NoteDispatch(foreign, foreign + 1, true, a_guest, a_host);
++	foreign++;
++	Check(c.Intact(foreign) && c.guest.Size() == 1, "the dispatch joins the chain");
++	Check(c.guest.Check(std::span<const Range>(a_guest)) == Verdict::Waw, "the next dispatch sees the chain");
++	// An imprecise dispatch poisons the chain: still intact, but every check is a hazard, until a
++	// ShaderAccess flush restarts it clean.
++	Chain d0 = c;
++	d0.NoteDispatch(foreign, foreign + 1, false, {}, {}, false);
++	Check(!d0.Intact(foreign + 1), "modes 1-3: an imprecise dispatch invalidates");
++	Chain d = c;
++	d.NoteDispatch(foreign, foreign + 1, false, {}, {});
++	Check(d.Intact(foreign + 1), "an imprecise dispatch keeps the chain intact");
++	Check(d.guest.Check(std::span<const Range>(a_host)) != Verdict::Free &&
++	          d.guest.Check(std::span<const Range>()) != Verdict::Free,
++	      "a poisoned chain reports a hazard for any access");
++	d.OnFlush(foreign + 1, true, Compute, ShRead | ShWrite, AllCommands, MemRead | MemWrite, false);
++	Check(d.Intact(foreign + 1) && d.guest.Empty() && !d.guest.Poisoned(), "ShaderAccess after it restarts a clean chain");
++	// After a foreign command a poisoned chain is just invalid.
++	Chain d2 = c;
++	d2.NoteDispatch(foreign, foreign + 1, false, {}, {});
++	d2.OnFlush(foreign + 2, true, Compute, ShRead | ShWrite, AllCommands, MemRead | MemWrite, false);
++	Check(!d2.Intact(foreign + 2), "a foreign command after the imprecise dispatch invalidates");
++	// Two commands recorded (a label, then the dispatch): not the chain's only command.
++	Chain e = c;
++	e.NoteDispatch(foreign + 1, foreign + 2, true, a_guest, a_host);
++	Check(!e.Intact(foreign + 2), "another command before the dispatch invalidates");
++	// Any foreign command (a draw, a copy) breaks intactness without a flush.
++	Check(!c.Intact(foreign + 1), "a foreign command breaks the chain");
++	// Image barriers recorded alone that are not the dispatch's own: invalidate.
++	Chain f = c;
++	f.OnFlush(foreign, false, 0, 0, 0, 0, true);
++	Check(!f.Intact(foreign), "foreign side barriers invalidate");
++	// The dispatch's own side barriers: the chain stays.
++	Chain g = c;
++	g.OnFlush(foreign, false, 0, 0, 0, 0, false);
++	Check(g.Intact(foreign) && g.guest.Size() == 1, "own side barriers keep the chain");
++	// A ShaderAccess flush of an intact chain restarts it empty.
++	c.OnFlush(foreign, true, Compute, ShRead | ShWrite, AllCommands, MemRead | MemWrite, false);
++	Check(c.Intact(foreign) && c.guest.Empty(), "ShaderAccess restarts an intact chain empty");
++	// A flush of a barrier that does not reach compute keeps an intact chain as it is.
++	c.NoteDispatch(foreign, foreign + 1, true, a_guest, a_host);
++	foreign++;
++	c.OnFlush(foreign, true, AllGraphics | Compute | Transfer, ShWrite | XferWrite, DrawIndirect, IndRead, false);
++	Check(c.Intact(foreign) && c.guest.Size() == 1, "an unrelated memory barrier keeps the chain");
++	// ... but not after a foreign command.
++	c.OnFlush(foreign + 1, true, AllGraphics | Compute | Transfer, ShWrite | XferWrite, DrawIndirect, IndRead, false);
++	Check(!c.Intact(foreign + 1), "a flush after a foreign command invalidates");
++}
++
++int main() {
++	TestOverlaps();
++	TestAliasing();
++	TestIndirectArguments();
++	TestCapacity();
++	TestChainReset();
++	TestChain();
++	std::printf("gpu hazard tests passed\n");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
