@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Thu, 03 Dec 2026 00:11:12 -0800
+Subject: [PATCH] perf(videoout): pace matching native FPS caps on vblank
+
+A native cap equal to the configured guest vblank frequency can schedule
+two deadlines for the same frame. If the cap deadline slips past its
+vblank, a ready flip can miss that tick and wait another interval.
+
+Use the absolute vblank schedule as the only presentation deadline for
+matching caps in non-Immediate modes while frame-limit pacing is enabled.
+Keep the independent cap deadline for Immediate and other cap rates.
+Carry the pending vblank into and out of the relative schedule, and skip
+expired ticks. Keep game-step updates on successful flips.
+
+ASTROHYBRID_FPS_PACING=0 opts out of the matching-cap path.
+
+---
+ src/graphics/presentation/videoOut.cpp | 41 ++++++++++++++++++------------
+ 1 file changed, 25 insertions(+), 16 deletions(-)
+
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -1056,16 +1056,17 @@
+ 
+ 	// Default (relative) timeline.
+ 	int64_t total_wait = 0;
+-	// Absolute timeline (KYTY_PRESENT_ABS_VBLANK).
++	// Absolute timeline (KYTY_PRESENT_ABS_VBLANK and vblank-synced caps).
+ 	bool     abs_active  = false;
+ 	uint64_t abs_origin  = 0;
+ 	uint64_t abs_index   = 0;
+ 	uint32_t abs_refresh = 0;
++	uint64_t next_synced_vblank = 0;
+ 	uint32_t previous_limit = FRAME_LIMIT_DISABLED;
+ 	uint64_t next_flip = 0;
+ 
+ 	GameStep game_step;
+-	const auto flip = [&](uint32_t limit) {
++	const auto flip = [&](uint32_t limit, bool vblank_synced = false) {
+ 		if (limit == 0) {
+ 			const bool flipped = m_flip_queue.Flip(0);
+ 			if (flipped) {
+@@ -1074,12 +1075,12 @@
+ 			return flipped;
+ 		}
+ 		const auto now = Common::Timer::QueryPerformanceCounter();
+-		if (now < next_flip || !m_flip_queue.Flip(0)) {
++		if ((!vblank_synced && now < next_flip) || !m_flip_queue.Flip(0)) {
+ 			return false;
+ 		}
+ 		// Carry small timer overshoots forward without accumulating them. After a late frame,
+ 		// start a fresh interval so the next frame cannot arrive in a catch-up burst.
+-		const bool on_cadence = g_frame_limit_pacing.On() && next_flip != 0 &&
++		const bool on_cadence = !vblank_synced && g_frame_limit_pacing.On() && next_flip != 0 &&
+ 		                        now - next_flip <= frequency / 1000;
+ 		next_flip = (on_cadence ? next_flip : now) + (frequency + limit - 1) / limit;
+ 		UpdateGameStep(game_step, now, frequency, limit);
+@@ -1101,17 +1102,22 @@
+ 		                                        ? g_custom_frame_limit.load(std::memory_order_relaxed)
+ 		                                        : FRAME_LIMITS[choice])
+ 		                                 : 0u;
+-		const bool absolute = g_present_abs_vblank.On() ||
+-		                      (limit_enabled && Config::GetPresentMode() == Config::PresentMode::Immediate);
++		const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
++		const bool immediate = Config::GetPresentMode() == Config::PresentMode::Immediate;
++		// A second deadline at the vblank rate can miss the very tick scheduled to present.
++		const bool vblank_synced = !immediate && limit == refresh && g_frame_limit_pacing.On();
++		const bool absolute = g_present_abs_vblank.On() || (limit_enabled && immediate) ||
++		                      vblank_synced;
+ 		bool       behind      = false; // a vblank deadline was missed: may present a blank frame
+ 		uint64_t   frame_begin = 0;
+ 		uint64_t   period      = 1;
+ 		if (absolute) {
+-			const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
+-			const auto now     = Common::Timer::QueryPerformanceCounter();
++			const auto now = Common::Timer::QueryPerformanceCounter();
+ 			if (!abs_active || refresh != abs_refresh) {
++				// A relative vblank may already be scheduled when the matching cap turns on.
++				const auto wait = vblank_synced && !abs_active ? std::max(total_wait, int64_t {0}) : 0;
+ 				abs_active  = true;
+-				abs_origin  = now;
++				abs_origin  = now + static_cast<uint64_t>(wait);
+ 				abs_index   = 0;
+ 				abs_refresh = refresh;
+ 			}
+@@ -1129,8 +1135,7 @@
+ 					deadline = deadline_for(++abs_index);
+ 				}
+ 			}
+-			if (Config::GetPresentMode() == Config::PresentMode::Immediate &&
+-			    !m_presenter.IsGuestPaused()) {
++			if (immediate && !m_presenter.IsGuestPaused()) {
+ 				// Present each ready flip as it arrives; the guest's vblank events keep their clock.
+ 				while (!token.stop_requested() &&
+ 				       Common::Timer::QueryPerformanceCounter() < deadline) {
+@@ -1157,17 +1162,22 @@
+ 				break;
+ 			}
+ 			abs_index++;
++			next_synced_vblank = vblank_synced ? deadline_for(abs_index) : 0;
+ 
+ 			if (m_presenter.IsGuestPaused()) {
+ 				(void)m_presenter.PresentLastFrame();
+ 				continue;
+ 			}
+ 		} else {
++			const auto sleep_begin = Common::Timer::QueryPerformanceCounter();
+ 			if (abs_active) {
++				// Keep a pending tick when leaving the synced cap. Expired ticks stay skipped.
++				total_wait = next_synced_vblank > sleep_begin
++				                 ? static_cast<int64_t>(next_synced_vblank - sleep_begin)
++				                 : 0;
+ 				abs_active = false;
+-				total_wait = 0;
++				next_synced_vblank = 0;
+ 			}
+-			const auto sleep_begin = Common::Timer::QueryPerformanceCounter();
+ 			if (total_wait > 0) {
+ 				const auto remaining_us =
+ 				    (static_cast<uint64_t>(total_wait) * 1000000u + frequency - 1) / frequency;
+@@ -1180,8 +1190,7 @@
+ 			frame_begin = Common::Timer::QueryPerformanceCounter();
+ 			total_wait -= static_cast<int64_t>(frame_begin - sleep_begin);
+ 
+-			const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
+-			period             = std::max(frequency / refresh, uint64_t {1});
++			period = std::max(frequency / refresh, uint64_t {1});
+ 
+ 			if (m_presenter.IsGuestPaused()) {
+ 				(void)m_presenter.PresentLastFrame();
+@@ -1194,7 +1203,7 @@
+ 		}
+ 
+ 		VblankBegin();
+-		bool presented = flip(limit);
++		bool presented = flip(limit, vblank_synced);
+ 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
+ 			if (m_presenter.PresentLastFrame()) {
+ 				presented = true;
