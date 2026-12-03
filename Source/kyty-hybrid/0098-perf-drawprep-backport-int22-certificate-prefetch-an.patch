@@ -1,0 +1,606 @@
+From 4672f38f83eac8a4760adac1fe1c70a46885c0ab Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 17:35:19 -0300
+Subject: [PATCH] perf(drawprep): backport int22 certificate, prefetch, and
+ handover switches (KYTY_CERT_COUNT_LAZY, KYTY_CERT_PREFETCH,
+ KYTY_CLEAN_UNTOUCHED_RANGES, KYTY_BK_HANDOVER)
+
+---
+ CMakeLists.txt                                |  10 +
+ src/common/profiler.h                         |   5 +
+ .../host_gpu/renderer/drawPrep/bookkeep.h     |  82 +++++++
+ .../host_gpu/renderer/drawPrep/drawPrep.cpp   | 204 +++++++++++++++++-
+ .../host_gpu/renderer/drawPrep/drawPrep.h     |   9 +
+ .../host_gpu/renderer/drawPrep/window.h       |  11 +
+ tests/DrawPrepCertLeanTests.cpp               |  90 ++++++++
+ 7 files changed, 409 insertions(+), 2 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/drawPrep/bookkeep.h
+ create mode 100644 tests/DrawPrepCertLeanTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..afb4ec4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -733,6 +733,15 @@ if(LINUX)
+ 	target_link_libraries(live_switch_tests Threads::Threads)
+ endif()
+ 
++add_executable(draw_prep_cert_lean_tests EXCLUDE_FROM_ALL
++	"${KYTY_TESTS_DIR}/DrawPrepCertLeanTests.cpp"
++)
++target_link_libraries(draw_prep_cert_lean_tests common)
++target_include_directories(draw_prep_cert_lean_tests PRIVATE ${inc_headers})
++if(LINUX)
++	target_link_libraries(draw_prep_cert_lean_tests Threads::Threads)
++endif()
++
+ # KYTY_GUEST_PROBE (common/guestProbe.h): probes retiring while other threads run through them, and a
+ # deferred probe sharing a normal probe's address.
+ add_executable(guest_probe_tests EXCLUDE_FROM_ALL
+@@ -1247,6 +1256,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME cpu_placement_vcache_pending
+ 	         COMMAND $<TARGET_FILE:cpu_placement_tests> --vcache pending)
+ 	add_test(NAME live_switch COMMAND $<TARGET_FILE:live_switch_tests>)
++	add_test(NAME draw_prep_cert_lean COMMAND $<TARGET_FILE:draw_prep_cert_lean_tests>)
+ 	add_test(NAME guest_probe_retire COMMAND $<TARGET_FILE:guest_probe_tests>)
+ 	add_test(NAME guest_probe_shared COMMAND $<TARGET_FILE:guest_probe_tests> --shared)
+ 	add_test(NAME guest_probe_equals COMMAND $<TARGET_FILE:guest_probe_tests> --equals)
+diff --git a/src/common/profiler.h b/src/common/profiler.h
+index 36651b1..be61f98 100644
+--- a/src/common/profiler.h
++++ b/src/common/profiler.h
+@@ -1440,6 +1440,11 @@ void CountFrameWorkShared(FrameWork kind) noexcept;
+ // shared atomics). Diagnostics and tests.
+ [[nodiscard]] uint64_t FrameEventTotal(FrameEvent kind);
+ 
++// Whether CountFrameEvent counts anything now (callers may skip computing amounts otherwise).
++[[nodiscard]] inline bool FrameEventsOn() noexcept {
++	return Detail::g_event_sink.load(std::memory_order_relaxed) != Detail::CounterSink::Off;
++}
++
+ inline void CountFrameEvent(FrameEvent kind, uint64_t amount) {
+ 	const auto sink = Detail::g_event_sink.load(std::memory_order_relaxed);
+ 	if (sink == Detail::CounterSink::Off) [[likely]] {
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/bookkeep.h b/src/graphics/host_gpu/renderer/drawPrep/bookkeep.h
+new file mode 100644
+index 0000000..c3da938
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/drawPrep/bookkeep.h
+@@ -0,0 +1,82 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_BOOKKEEP_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_BOOKKEEP_H_
++
++// Backported DrawPrep handover bookkeeping helper (KYTY_BK_HANDOVER, from upstream int22).
++// Kept free of renderer runtime dependencies so unit tests can exercise it directly.
++
++#include <atomic>
++#include <cinttypes>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++namespace Libs::Graphics::DrawPrep::Bookkeep {
++
++enum class Mode : uint8_t { Off = 0, On = 1, Verify = 2 };
++
++[[nodiscard]] inline Mode ParseMode(const char* value) noexcept {
++	if (value == nullptr || value[0] == '\0') {
++		return Mode::Off;
++	}
++	if (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0) {
++		return Mode::On;
++	}
++	if (std::strcmp(value, "2") == 0 || std::strcmp(value, "verify") == 0) {
++		return Mode::Verify;
++	}
++	return Mode::Off;
++}
++
++// KYTY_BK_HANDOVER: the positions [head, end) the commit thread has seen finished by a worker. A
++// position's slot cannot change state after Done until the commit thread retires it, so a head
++// inside the run is ready without another look at its state word.
++class ReadyRun {
++public:
++	[[nodiscard]] bool Covers(uint64_t head) const noexcept { return head < m_end && head >= m_begin; }
++
++	// The head is ready (prepared by a worker or by this thread): note it and the positions after it
++	// that `done_at(position)` reports finished, up to `tail` (published) and at most `cap` beyond the
++	// head. Returns how many positions beyond the head were noted.
++	template <typename DoneAt>
++	uint32_t Extend(uint64_t head, uint64_t tail, uint32_t cap, DoneAt&& done_at) {
++		m_begin = head;
++		m_end   = head + 1u;
++		while (m_end < tail && m_end - head <= cap && done_at(m_end)) {
++			m_end++;
++		}
++		return static_cast<uint32_t>(m_end - head - 1u);
++	}
++
++	void Reset() noexcept { m_begin = m_end = 0; }
++	[[nodiscard]] uint64_t End() const noexcept { return m_end; }
++
++private:
++	uint64_t m_begin = 0;
++	uint64_t m_end   = 0;
++};
++
++struct HandoverTotals {
++	std::atomic<uint64_t> heads {0};
++	std::atomic<uint64_t> run_heads {0};
++	std::atomic<uint64_t> runs {0};
++	std::atomic<uint64_t> run_positions {0};
++	std::atomic<uint64_t> verify_checks {0};
++	std::atomic<uint64_t> verify_mismatches {0};
++
++	static void Add(std::atomic<uint64_t>& counter, uint64_t delta = 1) noexcept {
++		counter.store(counter.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
++	}
++};
++
++inline void ReportMismatch(std::atomic<uint64_t>& mismatches, const char* part,
++                           const char* detail) noexcept {
++	const auto count = mismatches.fetch_add(1, std::memory_order_relaxed) + 1u;
++	if (count <= 16u) {
++		std::fprintf(stderr, "BookkeepVerify(%s): %s\n", part, detail);
++		std::fflush(stderr);
++	}
++}
++
++} // namespace Libs::Graphics::DrawPrep::Bookkeep
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_BOOKKEEP_H_
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+index e207ee4..7ad4208 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.cpp
+@@ -308,7 +308,7 @@ bool PacketHookActive() {
+ 	return passive && tracy::ProfilerAvailable() && TracyIsConnected;
+ }
+ 
+-static bool ReadsUntouched(const PreparedDraw& prepared);
++static bool ReadsUntouched(PreparedDraw& prepared);
+ 
+ void Prepare(PipelineCache& pipeline_cache, const RegisterSnapshot& registers, bool eligible,
+              bool exact, PreparedDraw& prepared) {
+@@ -322,6 +322,8 @@ void Prepare(PipelineCache& pipeline_cache, const RegisterSnapshot& registers, b
+ 	prepared.certificate.clear();
+ 	prepared.certificate_built = false;
+ 	prepared.reads_untouched   = false;
++	prepared.touched_reads.clear();
++	prepared.touched_valid     = false;
+ 	if (!eligible) {
+ 		prepared.failure = Failure::Ineligible;
+ 		return;
+@@ -442,17 +444,99 @@ static bool RangesUntouched(std::span<const Coherence::Range> ranges) {
+ 	return true;
+ }
+ 
++// KYTY_CLEAN_UNTOUCHED_RANGES (live, default 0; with KYTY_CLEAN_UNTOUCHED=1): a preparation whose
++// ranges were not all untouched records the touched ones (touched_reads), and a commit whose log
++// check found no transition touching the certificate since the preparation began runs the clean
++// predicate on those only. 2/verify runs the exact check too and counts mismatches.
++static Live::Switch g_clean_untouched_ranges("KYTY_CLEAN_UNTOUCHED_RANGES", [](const char* value) -> int64_t {
++	if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
++		return 0;
++	}
++	return std::strcmp(value, "verify") == 0 || std::strcmp(value, "2") == 0 ? 2 : 1;
++});
++
++static void CollectTouched(PreparedDraw& prepared) {
++	prepared.touched_reads.clear();
++	for (const auto list: {prepared.reads.Ranges(), prepared.reads.DigestRanges()}) {
++		for (const auto& range: list) {
++			if (GpuTouched::g_pages.AnyTouched(range.begin, range.end)) {
++				prepared.touched_reads.push_back(range);
++			}
++		}
++	}
++	prepared.touched_valid = true;
++}
++
+ // The preparing thread, after the read set is final (and its certificate built, if any).
+-static bool ReadsUntouched(const PreparedDraw& prepared) {
++static bool ReadsUntouched(PreparedDraw& prepared) {
++	prepared.touched_valid = false;
+ 	if (g_clean_untouched.Get() == 0 || !GpuTouched::Enabled()) {
+ 		return false;
+ 	}
++	if (g_clean_untouched_ranges.Get() != 0) {
++		CollectTouched(prepared);
++		return prepared.touched_reads.empty();
++	}
+ 	if (prepared.certificate_built) {
+ 		return RangesUntouched(prepared.certificate);
+ 	}
+ 	return RangesUntouched(prepared.reads.Ranges()) && RangesUntouched(prepared.reads.DigestRanges());
+ }
+ 
++// KYTY_CERT_PREFETCH (live, default 0): when the commit thread has the head ready, it issues cache
++// prefetches for the next positions' state word, certificate header, and range lists (1: header +
++// certificate + unclean reads; 2: also read/digest lists unconditionally). A hint only.
++static Live::Switch g_cert_prefetch("KYTY_CERT_PREFETCH", [](const char* value) -> int64_t {
++	if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
++		return 0;
++	}
++	return std::strcmp(value, "2") == 0 ? 2 : 1;
++});
++
++static inline void PrefetchLine(const void* address) {
++#if defined(__clang__) || defined(__GNUC__)
++	__builtin_prefetch(address, 0, 3);
++#elif defined(_M_X64) || defined(_M_IX86)
++	_mm_prefetch(static_cast<const char*>(address), _MM_HINT_T0);
++#endif
++}
++
++template <typename T>
++static void PrefetchSpan(std::span<const T> items, size_t max_lines) {
++	const auto* begin = reinterpret_cast<const uint8_t*>(items.data());
++	const auto  bytes = items.size_bytes();
++	for (size_t offset = 0, lines = 0; offset < bytes && lines < max_lines; offset += 64, lines++) {
++		PrefetchLine(begin + offset);
++	}
++}
++
++static void PrefetchHeader(const PreparedDraw& prepared, int64_t mode) {
++	PrefetchLine(&prepared.coherence_generation);
++	PrefetchLine(&prepared.reads_untouched);
++	if (mode == 2) {
++		PrefetchLine(&prepared.reads);
++		PrefetchLine(reinterpret_cast<const uint8_t*>(&prepared.reads) + 128);
++	}
++}
++
++static void PrefetchCertificate(const PreparedDraw& prepared, int64_t mode) {
++	if (prepared.certificate_built) {
++		PrefetchSpan(std::span<const Coherence::Range>(prepared.certificate), 8);
++	}
++	if (mode == 2 || !prepared.reads_untouched) {
++		PrefetchLine(&prepared.reads);
++		PrefetchSpan(prepared.reads.Ranges(), 8);
++		PrefetchSpan(prepared.reads.DigestRanges(), 4);
++	}
++}
++
++// KYTY_BK_HANDOVER (live, default 0; bookkeep.h): amortize ReadyHead done checks across runs of
++// worker-finished slots. 0 off, 1 on, 2/verify re-checks Window::HeadDone() and counts mismatches.
++static Live::Switch g_bk_handover("KYTY_BK_HANDOVER", [](const char* value) -> int64_t {
++	return static_cast<int64_t>(Bookkeep::ParseMode(value));
++});
++static Bookkeep::HandoverTotals g_bk_handover_totals;
++
+ // Live (common/liveSwitch.h): the sequencer reads it per dispatch it parses; the op carries the
+ // decision to the resolver, so a change applies from the next parsed dispatch.
+ static Live::Switch g_dispatch_prep("KYTY_DRAW_PREP_DISPATCH", Live::ParseDefaultOff);
+@@ -495,6 +579,8 @@ void PrepareDispatch(PipelineCache& pipeline_cache, const RegisterSnapshot& regi
+ 	prepared.certificate.clear();
+ 	prepared.certificate_built = false;
+ 	prepared.reads_untouched   = false;
++	prepared.touched_reads.clear();
++	prepared.touched_valid     = false;
+ 	if (!eligible) {
+ 		prepared.failure = Failure::Ineligible;
+ 		return;
+@@ -646,6 +732,8 @@ static std::atomic<uint64_t> g_clean_since_mismatches {0};
+ static std::atomic<uint64_t> g_untouched_checks {0};
+ static std::atomic<uint64_t> g_untouched_hits {0};
+ static std::atomic<uint64_t> g_untouched_mismatches {0};
++static std::atomic<uint64_t> g_untouched_ranges_checks {0};
++static std::atomic<uint64_t> g_untouched_ranges_mismatches {0};
+ 
+ static bool AllCleanAfterLog(const PreparedDraw& prepared) {
+ 	if (const auto untouched = g_clean_untouched.Get(); untouched != 0) {
+@@ -653,6 +741,42 @@ static bool AllCleanAfterLog(const PreparedDraw& prepared) {
+ 			if (prepared.reads_untouched) {
+ 				return true;
+ 			}
++			if (prepared.touched_valid) {
++				// KYTY_CLEAN_UNTOUCHED_RANGES: only the ranges that were touched.
++				const auto since    = prepared.coherence_generation;
++				const bool shortcut = g_clean_since.Get() == 1;
++				const auto is_clean = [&](uint64_t address, uint64_t size) {
++					return shortcut ? LibKernel::Memory::IsGpuCleanForReadSince(address, size, since)
++					                : LibKernel::Memory::IsGpuCleanForRead(address, size);
++				};
++				bool touched_clean = true;
++				for (const auto& range: prepared.touched_reads) {
++					if (!is_clean(range.begin, range.end - range.begin)) {
++						touched_clean = false;
++						break;
++					}
++				}
++				if (g_clean_untouched_ranges.Get() != 2) {
++					return touched_clean;
++				}
++				const bool exact  = prepared.reads.AllClean(LibKernel::Memory::IsGpuCleanForRead);
++				const auto checks = g_untouched_ranges_checks.fetch_add(1, std::memory_order_relaxed) + 1;
++				if (touched_clean && !exact) {
++					const auto count =
++					    g_untouched_ranges_mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
++					if (count <= 16) {
++						std::printf("CleanUntouchedRanges: the touched ranges are clean but not all ranges "
++						            "(%zu ranges, %zu touched)\n",
++						            prepared.reads.Ranges().size(), prepared.touched_reads.size());
++					}
++				}
++				if ((checks & 0x3ffffu) == 0) {
++					std::printf("CleanUntouchedRanges verify: %" PRIu64 " checks, %" PRIu64 " mismatches\n",
++					            checks, g_untouched_ranges_mismatches.load(std::memory_order_relaxed));
++					std::fflush(stdout);
++				}
++				return exact;
++			}
+ 		} else {
+ 			// verify: the exact pass decides; count how often the shortcut applies and errs.
+ 			const bool exact = prepared.reads.AllClean(LibKernel::Memory::IsGpuCleanForRead);
+@@ -791,7 +915,16 @@ static bool CertificateHolds(PreparedDraw& prepared, Failure& failure) {
+ 	return true;
+ }
+ 
++// KYTY_CERT_COUNT_LAZY (live, default 0): CountCertificate walks the read and digest range lists
++// only when frame events are counted at all (Profiler::FrameEventsOn). Otherwise its sums are
++// thrown away, and for an untouched certificate (KYTY_CLEAN_UNTOUCHED) that walk was the commit's
++// only touch of those lists, cross-core misses included (~0.8% of Sky Garden CP time upstream).
++static Live::Switch g_cert_count_lazy("KYTY_CERT_COUNT_LAZY", Live::ParseDefaultOff);
++
+ static void CountCertificate(const PreparedDraw& prepared) {
++	if (g_cert_count_lazy.On() && !Profiler::FrameEventsOn()) {
++		return;
++	}
+ 	const auto ranges = prepared.reads.Ranges();
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepCertRanges, ranges.size());
+ 	uint64_t bytes = 0;
+@@ -1436,6 +1569,7 @@ uint64_t Engine::DropSpeculative() {
+ 
+ void Engine::SkipPublished(uint64_t count) {
+ 	EXIT_IF(!GuestGpu::IsGpuThread() || m_workers == nullptr);
++	m_ready_run.Reset();
+ 	auto& window = m_workers->window;
+ 	for (uint64_t i = 0; i < count; i++) {
+ 		EXIT_IF(window.Empty());
+@@ -1490,6 +1624,41 @@ Engine::Slot& Engine::ReadyHead() {
+ 	EXIT_IF(Speculative());
+ 	auto& slot = window.HeadPayload();
+ 	CommitStats::StepMark(CommitStats::Step::GapDrawOp);
++	// KYTY_BK_HANDOVER (bookkeep.h): a head inside the ready run was seen finished already.
++	const auto handover = static_cast<Bookkeep::Mode>(g_bk_handover.Get());
++	if (handover != Bookkeep::Mode::Off) {
++		Bookkeep::HandoverTotals::Add(g_bk_handover_totals.heads);
++		if (m_ready_run.Covers(window.Head())) {
++			bool ready = true;
++			if (handover == Bookkeep::Mode::Verify) {
++				Bookkeep::HandoverTotals::Add(g_bk_handover_totals.verify_checks);
++				ready = window.HeadDone();
++				if (!ready) {
++					Bookkeep::ReportMismatch(g_bk_handover_totals.verify_mismatches, "handover",
++					                         "head not done");
++					m_ready_run.Reset();
++				}
++				const auto checks = g_bk_handover_totals.verify_checks.load(std::memory_order_relaxed);
++				if ((checks & 0x3ffffu) == 0) {
++					std::printf("BookkeepHandover verify: %" PRIu64 " checks, %" PRIu64 " mismatches "
++					            "(heads=%" PRIu64 " run_heads=%" PRIu64 " runs=%" PRIu64 ")\n",
++					            checks,
++					            g_bk_handover_totals.verify_mismatches.load(std::memory_order_relaxed),
++					            g_bk_handover_totals.heads.load(std::memory_order_relaxed),
++					            g_bk_handover_totals.run_heads.load(std::memory_order_relaxed),
++					            g_bk_handover_totals.runs.load(std::memory_order_relaxed));
++					std::fflush(stdout);
++				}
++			}
++			if (ready) {
++				Profiler::CountFrameEvent(Profiler::FrameEvent::DrawPrepReady);
++				Bookkeep::HandoverTotals::Add(g_bk_handover_totals.run_heads);
++				CommitStats::StepMark(CommitStats::Step::GapHead);
++				PrefetchAhead();
++				return slot;
++			}
++		}
++	}
+ 	const auto stats_start = CommitStats::Now();
+ 	const auto head_result = window.ClaimOrObserveHead();
+ 	if (head_result == Window<Slot>::HeadResult::SelfClaimed) {
+@@ -1576,10 +1745,41 @@ Engine::Slot& Engine::ReadyHead() {
+ 			CommitStats::NoteHead(0, CommitStats::Now() - stats_start);
+ 		}
+ 	}
++	if (handover != Bookkeep::Mode::Off) {
++		// The head is ready: note the finished positions after it (one acquire load each), up to
++		// a segment's cap (32 draws).
++		constexpr uint32_t ReadyRunCap = 32;
++		const auto         positions =
++		    m_ready_run.Extend(window.Head(), window.Tail(), ReadyRunCap,
++		                       [&window](uint64_t seq) { return window.DoneAt(seq); });
++		if (positions != 0) {
++			Bookkeep::HandoverTotals::Add(g_bk_handover_totals.runs);
++			Bookkeep::HandoverTotals::Add(g_bk_handover_totals.run_positions, positions);
++		}
++	}
+ 	CommitStats::StepMark(CommitStats::Step::GapHead);
++	PrefetchAhead();
+ 	return slot;
+ }
+ 
++void Engine::PrefetchAhead() {
++	auto& window = m_workers->window;
++	if (const auto mode = g_cert_prefetch.Get(); mode != 0) {
++		// KYTY_CERT_PREFETCH, a two-step pipeline: the position after next gets its state word and
++		// certificate header lines prefetched; the next one (whose lines the previous commit
++		// prefetched), when its preparation is done, gets its range lists prefetched.
++		const auto head = window.Head();
++		const auto tail = window.Tail();
++		if (head + 2u < tail) {
++			PrefetchLine(window.StateAddress(head + 2u));
++			PrefetchHeader(window.PayloadAt(head + 2u).prepared, mode);
++		}
++		if (head + 1u < tail && window.DoneAt(head + 1u)) {
++			PrefetchCertificate(window.PayloadAt(head + 1u).prepared, mode);
++		}
++	}
++}
++
+ bool Engine::IndirectEnabled() {
+ 	static const bool enabled = [] {
+ 		const char* value = std::getenv("KYTY_DRAW_PREP_INDIRECT");
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+index d34b452..1096654 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/drawPrep.h
+@@ -2,6 +2,7 @@
+ #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DRAWPREP_DRAWPREP_H_
+ 
+ #include "graphics/guest_gpu/hardwareContext.h"
++#include "graphics/host_gpu/renderer/drawPrep/bookkeep.h"
+ #include "graphics/host_gpu/renderer/drawPrep/packetClass.h"
+ #include "graphics/host_gpu/renderer/drawPrep/readSet.h"
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+@@ -163,6 +164,10 @@ struct PreparedDraw {
+ 	// KYTY_CLEAN_UNTOUCHED: no page of a read or digest range had ever been touched by a GPU-side
+ 	// transition when the preparation finished (GpuTouched, checked by the preparing thread).
+ 	bool reads_untouched = false;
++	// KYTY_CLEAN_UNTOUCHED_RANGES: when not all were untouched, the read and digest ranges
++	// (reads.Ranges(), reads.DigestRanges()) that were touched, in that order (touched_valid).
++	std::vector<Coherence::Range> touched_reads;
++	bool                          touched_valid = false;
+ 	// KYTY_DRAW_PREP_DISPATCH: a dispatch slot's preparation (GetComputeProgram's outputs).
+ 	ShaderComputeInputInfo   compute_info;
+ 	PipelineCache::StagePrep compute_prep;
+@@ -374,6 +379,8 @@ private:
+ 	// The head slot once prepared (by a worker, or here); the caller commits or uses it, then
+ 	// retires it.
+ 	Slot& ReadyHead();
++	// KYTY_CERT_PREFETCH: the hints for the next positions once the head is ready.
++	void PrefetchAhead();
+ 	void NoteFence();
+ 	void FillSlot(Slot& slot, uint64_t submit_id, const DrawIndexArgs* index_args,
+ 	              const DrawAutoArgs* auto_args, const HW::Context& context,
+@@ -383,6 +390,8 @@ private:
+ 	Mode                     m_mode;
+ 	std::function<void()>    m_service_commands;
+ 	std::function<void()>    m_after_commit;
++	// KYTY_BK_HANDOVER: positions the commit thread has seen finished (bookkeep.h).
++	Bookkeep::ReadyRun       m_ready_run;
+ 	std::unique_ptr<Slot>    m_inline_slot;
+ 	std::unique_ptr<Workers> m_workers; // parallel mode: the window and its threads
+ 	uint64_t                 m_draws_since_fence = 0;
+diff --git a/src/graphics/host_gpu/renderer/drawPrep/window.h b/src/graphics/host_gpu/renderer/drawPrep/window.h
+index bb2a4e8..9e6914c 100644
+--- a/src/graphics/host_gpu/renderer/drawPrep/window.h
++++ b/src/graphics/host_gpu/renderer/drawPrep/window.h
+@@ -89,6 +89,17 @@ public:
+ 		    expected, Encode(head, State::Claimed), std::memory_order_acq_rel);
+ 	}
+ 
++	// Position `seq` was claimed by a worker that has finished (a hint for seq != Head(); the
++	// acquire load still makes its payload visible).
++	[[nodiscard]] bool DoneAt(uint64_t seq) const noexcept {
++		return m_slots[seq & m_mask].state.load(std::memory_order_acquire) == Encode(seq, State::Done);
++	}
++
++	// The address of position `seq`'s state word (cache prefetch hints only).
++	[[nodiscard]] const void* StateAddress(uint64_t seq) const noexcept {
++		return &m_slots[seq & m_mask].state;
++	}
++
+ 	// The head was claimed by a worker that has finished.
+ 	[[nodiscard]] bool HeadDone() const noexcept {
+ 		const auto head = Head();
+diff --git a/tests/DrawPrepCertLeanTests.cpp b/tests/DrawPrepCertLeanTests.cpp
+new file mode 100644
+index 0000000..627a9cd
+--- /dev/null
++++ b/tests/DrawPrepCertLeanTests.cpp
+@@ -0,0 +1,90 @@
++#include "common/profiler.h"
++#include "graphics/host_gpu/renderer/drawPrep/bookkeep.h"
++#include "graphics/host_gpu/renderer/drawPrep/window.h"
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace {
++
++using namespace Libs::Graphics::DrawPrep;
++
++void Check(bool ok, const char* msg) {
++	if (!ok) {
++		std::fprintf(stderr, "DrawPrepCertLeanTests FAILED: %s\n", msg);
++		std::exit(1);
++	}
++}
++
++void TestParseMode() {
++	Check(Bookkeep::ParseMode(nullptr) == Bookkeep::Mode::Off, "nullptr -> Off");
++	Check(Bookkeep::ParseMode("") == Bookkeep::Mode::Off, "empty -> Off");
++	Check(Bookkeep::ParseMode("0") == Bookkeep::Mode::Off, "0 -> Off");
++	Check(Bookkeep::ParseMode("1") == Bookkeep::Mode::On, "1 -> On");
++	Check(Bookkeep::ParseMode("on") == Bookkeep::Mode::On, "on -> On");
++	Check(Bookkeep::ParseMode("2") == Bookkeep::Mode::Verify, "2 -> Verify");
++	Check(Bookkeep::ParseMode("verify") == Bookkeep::Mode::Verify, "verify -> Verify");
++	Check(Bookkeep::ParseMode("bogus") == Bookkeep::Mode::Off, "bogus -> Off");
++}
++
++void TestReadyRun() {
++	Bookkeep::ReadyRun run;
++	Check(!run.Covers(0), "empty run covers nothing");
++	// Extend from head=10 across positions 10..15 with 11,12,13 done and 14 not done.
++	const auto noted = run.Extend(10, 16, 32, [](uint64_t seq) { return seq <= 13; });
++	Check(noted == 3, "expected 3 positions beyond head");
++	Check(run.End() == 14, "expected End == 14");
++	Check(!run.Covers(9), "before begin");
++	Check(run.Covers(10) && run.Covers(11) && run.Covers(12) && run.Covers(13), "inside run");
++	Check(!run.Covers(14), "past end");
++
++	// Respect cap even when all subsequent positions are done.
++	const auto capped = run.Extend(20, 100, 4, [](uint64_t) { return true; });
++	Check(capped == 4 && run.End() == 25, "cap must bound Extend");
++	Check(run.Covers(24) && !run.Covers(25), "cap boundary");
++
++	run.Reset();
++	Check(!run.Covers(20) && run.End() == 0, "Reset clears run");
++}
++
++void TestWindowDoneAtAndStateAddress() {
++	Window<int> w(8);
++	for (int i = 0; i < 4; i++) {
++		w.Reserve() = i * 10;
++		w.Publish();
++	}
++	Check(!w.DoneAt(0) && !w.DoneAt(1), "published slots are not Done");
++	Check(w.StateAddress(0) != w.StateAddress(1), "distinct slots have distinct state addresses");
++
++	uint64_t seq0 = 0;
++	uint64_t seq1 = 0;
++	Check(w.TryClaim(seq0) != nullptr && seq0 == 0, "claim 0");
++	Check(w.TryClaim(seq1) != nullptr && seq1 == 1, "claim 1");
++	w.Complete(seq0);
++	w.Complete(seq1);
++	Check(w.DoneAt(0) && w.DoneAt(1) && !w.DoneAt(2), "DoneAt reflects worker completions");
++
++	Bookkeep::ReadyRun run;
++	const auto extra = run.Extend(w.Head(), w.Tail(), 32, [&w](uint64_t s) { return w.DoneAt(s); });
++	Check(extra == 1 && run.Covers(0) && run.Covers(1) && !run.Covers(2), "ReadyRun + Window DoneAt");
++	w.Retire();
++	Check(w.Head() == 1 && run.Covers(w.Head()), "next head covered by run");
++	w.Retire();
++	Check(w.Head() == 2 && !run.Covers(w.Head()), "run ends before unfinished slot 2");
++}
++
++void TestProfilerFrameEventsOn() {
++	// With profiler not connected, FrameEventsOn() must be false so KYTY_CERT_COUNT_LAZY skips.
++	Check(!Profiler::FrameEventsOn(), "FrameEventsOn should be false when profiler is off");
++}
++
++} // namespace
++
++int main() {
++	TestParseMode();
++	TestReadyRun();
++	TestWindowDoneAtAndStateAddress();
++	TestProfilerFrameEventsOn();
++	std::puts("DrawPrepCertLeanTests: all passed");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
