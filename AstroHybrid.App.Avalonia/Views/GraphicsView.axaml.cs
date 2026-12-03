@@ -14,26 +14,6 @@ namespace AstroHybrid.App.Avalonia.Views;
 
 public partial class GraphicsView : UserControl, IPageRefresh
 {
-    private static readonly (int Width, int Height)[] WidescreenResolutions =
-    {
-        (1280, 720), (1600, 900), (1920, 1080), (2560, 1440),
-    };
-
-    private static readonly string[] WidescreenLabels =
-    {
-        "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440",
-    };
-
-    private static readonly (int Width, int Height)[] UltrawideResolutions =
-    {
-        (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (2560, 1080), (3440, 1440),
-    };
-
-    private static readonly string[] UltrawideLabels =
-    {
-        "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "2560 x 1080 (21:9)", "3440 x 1440 (21:9)",
-    };
-
     private static readonly int[] FpsValues = { 30, 35, 45, 50, 55, 60, 0 };
 
     private static readonly string[] FpsLabels =
@@ -89,8 +69,8 @@ public partial class GraphicsView : UserControl, IPageRefresh
         _loading = true;
 
         var ultrawideAvailable = _backend.HasVariant("AstroBot-Ultrawide");
-        var resolutions = ultrawideAvailable ? UltrawideResolutions : WidescreenResolutions;
-        ResolutionBox.ItemsSource = ultrawideAvailable ? UltrawideLabels : WidescreenLabels;
+        var displaySizes = DisplaySizes.ForSavedSize(_settings.Width, _settings.Height, ultrawideAvailable);
+        ResolutionBox.ItemsSource = displaySizes.Choices;
 
         var devices = VulkanDevices.Enumerate();
         var gpuLabels = new List<string> { "Automatic - best graphics card" };
@@ -141,8 +121,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
                 ? "ON: the base build. Kyty's software ray tracing runs the game's tiled lighting and GI passes (KYTY_RT_SOFTWARE)."
                 : "OFF: AstroBot-NonRT, the faster lighting build. Switch to ON to play the original ray-traced lighting.";
 
-        var index = Array.FindIndex(resolutions, r => r.Width == _settings.Width && r.Height == _settings.Height);
-        ResolutionBox.SelectedIndex = index >= 0 ? index : 2;
+        ResolutionBox.SelectedIndex = displaySizes.SelectedIndex;
 
         var fpsIndex = Array.IndexOf(FpsValues, _settings.FpsLimit);
         FpsBox.SelectedIndex = fpsIndex >= 0 ? fpsIndex : 5;
@@ -240,12 +219,11 @@ public partial class GraphicsView : UserControl, IPageRefresh
             return;
         }
 
-        var resolutions = _backend.HasVariant("AstroBot-Ultrawide") ? UltrawideResolutions : WidescreenResolutions;
-        var resolution = ResolutionBox.SelectedIndex >= 0
-            ? resolutions[ResolutionBox.SelectedIndex]
-            : (Width: 1920, Height: 1080);
-        _settings.Width = resolution.Width;
-        _settings.Height = resolution.Height;
+        if (ResolutionBox.SelectedItem is DisplaySize resolution)
+        {
+            _settings.Width = resolution.Width;
+            _settings.Height = resolution.Height;
+        }
         _settings.FpsLimit = FpsBox.SelectedIndex >= 0 ? FpsValues[FpsBox.SelectedIndex] : 60;
         _settings.Fullscreen = FullscreenBox.IsChecked == true;
         if (WindowSizeBox.SelectedIndex >= 0)
@@ -280,17 +258,7 @@ public partial class GraphicsView : UserControl, IPageRefresh
     /// <summary>Largest screen-safe 16:9 resolution, used by Best Settings.</summary>
     public static (int Width, int Height) PickResolution(Size available)
     {
-        var bestWidth = 1280;
-        var bestHeight = 720;
-        foreach (var candidate in WidescreenResolutions)
-        {
-            if (candidate.Item1 <= available.Width && candidate.Item2 <= available.Height)
-            {
-                bestWidth = candidate.Item1;
-                bestHeight = candidate.Item2;
-            }
-        }
-
-        return (bestWidth, bestHeight);
+        var best = DisplaySizes.BestFit(available.Width, available.Height);
+        return (best.Width, best.Height);
     }
 }
