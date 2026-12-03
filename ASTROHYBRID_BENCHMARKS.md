@@ -108,6 +108,15 @@ python Tests/replay_opening_route.py creamy-canyon-01 benchmark-run --log Logs/h
 
 Pass the two acknowledgement IDs printed by the replay tool to `Tests/native_frame_windows.py` as `--window START_SEQ:END_SEQ`. Verify the character reaches the same landmarks in both test arms.
 
+### Sky Garden underwater gameplay
+
+We measured two sections inside `underwater_aerial_garden` using the 60 FPS-cap protocol above. Private spawn fixtures selected the platformer start and placed Astro near the aquarium or pool. The levels used their shipped objects, fish, vegetation, physics and renderer. The kelp route orbited the camera toward the fish school and swam from the coral to the sandy lane. The aquarium-floor route stayed near the original shield and dense sea grass. Each window started after the level had loaded, with image capture outside the timed portion. These are regional gameplay measurements.
+
+| Underwater route | Boots | Mean native FPS | Slowest 10 s FPS | p99 frame (ms) | 1% low FPS | Intervals >33.3 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Coral and kelp to the fish school | 1 | 59.0 | 58.3 | 33.3 | 30.0 | 8 / 1,257 |
+| Aquarium floor beside the shield and sea grass | 1 | 59.8 | 59.4 | 17.1 | 42.7 | 3 / 1,274 |
+
 ### Replaying these routes
 
 1. Use a private copy of the launcher settings and save. Enable `KYTY_FRAME_TIMES_LOG` and `KYTY_LIVE_FILE`. Set `ASTROHYBRID_DLSSG=0`, `ASTROHYBRID_FSRFG=0` and `ASTROHYBRID_FPS_LIMIT=unlimited`. Warm the cache, then alternate fresh control and patched boots, reversing their order for the second pair. Repeat with `ASTROHYBRID_FPS_LIMIT=60` to check pacing.
