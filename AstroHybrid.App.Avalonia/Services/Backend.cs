@@ -18,6 +18,9 @@ public sealed class AppSettings
     public string GamePath { get; set; } = "";
     public int Width { get; set; } = 1920;
     public int Height { get; set; } = 1080;
+    public bool Fixed1080p { get; set; }
+    public bool Fixed4K { get; set; }
+    public int RenderScalePercent { get; set; } = 100;
     public int FpsLimit { get; set; } = 60;
     public bool Fullscreen { get; set; }
     /// <summary>Windowed size (WindowSizeOptions); 0, and a file without it, is Automatic.</summary>
@@ -268,19 +271,26 @@ public sealed class Backend
             return;
         }
 
-        try
+        string executable = VariantName(settings);
+        if (settings.Fixed4K || settings.Fixed1080p)
         {
-            ControllerPrompts.Sync(Root, settings.ControllerPrompts, null,
-                new[] { settings.GamePath }, line => GameOutput?.Invoke(line));
-        }
-        catch (Exception exception)
-        {
-            GameOutput?.Invoke($"Controller prompts skipped: {exception.Message}");
+            try
+            {
+                string path = Path.Combine(HybridDirectory, executable);
+                executable = settings.Fixed4K
+                    ? AstroHybrid.App.Services.RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
+                    : AstroHybrid.App.Services.RenderResolutionPatcher.CreateFixed1080pVariant(path);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or IOException or UnauthorizedAccessException)
+            {
+                SetStatus($"Could not prepare the selected internal resolution. {ex.Message}");
+                return;
+            }
         }
 
         var arguments = new List<string>
         {
-            Script, "run", "--hybrid", "--game", settings.GamePath, "--exe", VariantName(settings),
+            Script, "run", "--hybrid", "--game", settings.GamePath, "--exe", executable,
         };
         if (settings.DirectAudio)
         {

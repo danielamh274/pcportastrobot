@@ -118,7 +118,7 @@
     <Compile Include="Models\InstallationState.cs" />
     <Compile Include="Models\UpdateInfo.cs" />
     <Compile Include="Services\SettingsManager.cs" />
-    <Compile Include="Services\ControllerPrompts.cs" />
+    <Compile Include="Services\RenderResolutionPatcher.cs" />
     <Compile Include="Services\GameValidator.cs" />
     <Compile Include="Services\GameSource.cs" />
     <Compile Include="Services\PackageReader.cs" />

@@ -46,6 +46,8 @@
     <Compile Include="GameSourceTests.cs" />
     <Compile Include="PackageSourceTests.cs" />
     <Compile Include="ArchiveSetupTests.cs" />
+    <Compile Include="..\Fixtures\RenderResolutionFixture.cs" Link="RenderResolutionFixture.cs" />
+    <Compile Include="RenderResolutionPatcherTests.cs" />
     <Compile Include="BuildManagerTests.cs" />
     <Compile Include="InstallationManagerTests.cs" />
     <Compile Include="CrashLogTests.cs" />

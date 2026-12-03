@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../AstroHybrid.App.Avalonia/Services/Backend.cs" Link="Backend.cs" />
-    <Compile Include="../../AstroHybrid.App.Avalonia/Services/DisplaySizes.cs" Link="DisplaySizes.cs" />
+    <Compile Include="../../AstroHybrid.App/Services/RenderResolutionPatcher.cs" Link="RenderResolutionPatcher.cs" />
+    <Compile Include="../Fixtures/RenderResolutionFixture.cs" Link="RenderResolutionFixture.cs" />
   </ItemGroup>
 </Project>

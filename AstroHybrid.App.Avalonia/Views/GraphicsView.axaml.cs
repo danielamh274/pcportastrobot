@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AstroHybrid.App.Avalonia.Services;
@@ -14,6 +15,26 @@ namespace AstroHybrid.App.Avalonia.Views;
 
 public partial class GraphicsView : UserControl, IPageRefresh
 {
+    private static readonly (int Width, int Height)[] WidescreenResolutions =
+    {
+        (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160),
+    };
+
+    private static readonly string[] WidescreenLabels =
+    {
+        "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160",
+    };
+
+    private static readonly (int Width, int Height)[] UltrawideResolutions =
+    {
+        (1280, 720), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160), (2560, 1080), (3440, 1440),
+    };
+
+    private static readonly string[] UltrawideLabels =
+    {
+        "1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160", "2560 x 1080 (21:9)", "3440 x 1440 (21:9)",
+    };
+
     private static readonly int[] FpsValues = { 30, 35, 45, 50, 55, 60, 0 };
 
     private static readonly string[] FpsLabels =
@@ -36,12 +57,14 @@ public partial class GraphicsView : UserControl, IPageRefresh
 
     public GraphicsView(Backend backend, AppSettings settings)
     {
+        _loading = true;
         InitializeComponent();
         _backend = backend;
         _settings = settings;
 
         FpsBox.ItemsSource = FpsLabels;
         OverlayBox.ItemsSource = OverlayLabels;
+        RenderResolutionBox.ItemsSource = new[] { "Dynamic (game)", "Fixed 1920 × 1080", "Fixed 4K temporal output" };
 
         // Windows-only rows keep the WPF labels and values so the page reads the
         // same; they are disabled and explained underneath.
@@ -132,6 +155,9 @@ public partial class GraphicsView : UserControl, IPageRefresh
         FullscreenBox.IsChecked = _settings.Fullscreen;
         RefreshWindowSize();
         UltrawideBox.IsChecked = _settings.Ultrawide && ultrawideAvailable;
+        RenderResolutionBox.SelectedIndex = _settings.Fixed4K ? 2 : _settings.Fixed1080p ? 1 : 0;
+        RenderScaleSlider.Value = Math.Clamp(_settings.RenderScalePercent, 50, 100);
+        ShowRenderScale();
         VsyncBox.IsChecked = _settings.VSync;
         LowLatencyBox.IsChecked = _settings.LowLatency;
 
@@ -207,8 +233,16 @@ public partial class GraphicsView : UserControl, IPageRefresh
         await Dispatcher.UIThread.InvokeAsync(() => ApplyLowLatencySupport(supported));
     }
 
-    private void OnCommitted(object? sender, SelectionChangedEventArgs e) =>
-        Commit(updateUpscale: sender == UpscaleBox);
+    private void OnCommitted(object? sender, SelectionChangedEventArgs e) => Commit();
+    private void OnRenderScaleChanged(object? sender, RangeBaseValueChangedEventArgs e) => Commit();
+
+    private void ShowRenderScale()
+    {
+        RenderScalePanel.IsVisible = _settings.Fixed4K;
+        int percent = (int)RenderScaleSlider.Value;
+        var size = AstroHybrid.App.Services.RenderResolutionPatcher.Scaled4KRenderSize(percent);
+        RenderScaleText.Text = $"{percent}% ({size.Width} × {size.Height})";
+    }
 
     private void OnCheckCommitted(object? sender, RoutedEventArgs e) => Commit();
 
@@ -231,6 +265,14 @@ public partial class GraphicsView : UserControl, IPageRefresh
             _settings.WindowSize = WindowSizeOptions.Normalize(WindowSizeBox.SelectedIndex);
         }
         _settings.Ultrawide = UltrawideBox.IsChecked == true && UltrawideBox.IsEnabled;
+        if (RenderResolutionBox.SelectedIndex >= 0)
+        {
+            _settings.Fixed1080p = RenderResolutionBox.SelectedIndex == 1;
+            _settings.Fixed4K = RenderResolutionBox.SelectedIndex == 2;
+        }
+        if (_settings.Fixed4K)
+            _settings.RenderScalePercent = (int)RenderScaleSlider.Value;
+        ShowRenderScale();
         _settings.GpuIndex = GpuBox.SelectedIndex > 0 ? GpuBox.SelectedIndex - 1 : -1;
         _settings.VSync = VsyncBox.IsChecked == true;
         _settings.LowLatency = LowLatencyBox.IsChecked == true && LowLatencyBox.IsEnabled;
@@ -258,7 +300,18 @@ public partial class GraphicsView : UserControl, IPageRefresh
     /// <summary>Largest 16:9 preset that fits the pixel work area, used by Best Settings.</summary>
     public static (int Width, int Height) PickResolution(PixelSize available)
     {
-        var best = DisplaySizes.BestFit(available.Width, available.Height);
-        return (best.Width, best.Height);
+        var bestWidth = 1280;
+        var bestHeight = 720;
+        foreach (var candidate in WidescreenResolutions)
+        {
+            // Best Settings keeps its 1440p limit. Users can select a 4K display explicitly.
+            if (candidate.Width <= 2560 && candidate.Width <= available.Width && candidate.Height <= available.Height)
+            {
+                bestWidth = candidate.Item1;
+                bestHeight = candidate.Item2;
+            }
+        }
+
+        return (bestWidth, bestHeight);
     }
 }

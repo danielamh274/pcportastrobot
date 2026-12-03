@@ -58,10 +58,15 @@ namespace AstroHybrid.App.Models
         [JsonPropertyName("allowRtx30FgOverride")]
         public bool AllowRtx30FgOverride { get; set; } = false;
 
-        // Keep Astro Bot's dynamic-resolution controller locked to level 0 (1920x1080) across
-        // Standard, Ultrawide, and SuperUltrawide executables to save VRAM on 8-12 GB GPUs (#114).
+        // Fix the internal scene dimensions. Temporal output and presentation remain independent.
         [JsonPropertyName("fixed1080p")]
         public bool Fixed1080p { get; set; } = false;
+
+        [JsonPropertyName("fixed4K")]
+        public bool Fixed4K { get; set; } = false;
+
+        [JsonPropertyName("renderScalePercent")]
+        public int RenderScalePercent { get; set; } = 100;
 
         [JsonPropertyName("lowlatency")]
         public bool LowLatency { get; set; } = false;

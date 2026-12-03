@@ -439,7 +439,8 @@ namespace AstroHybrid.App.Services
                 {
                     setup.UpgradeCommandBufferTable(candidate);
                     setup.UpgradeHavokContactShapeGuard(candidate);
-                    setup.SetFixed1080pCap(candidate, settings.Fixed1080p);
+                    // Undo the old controller patch in run-time copies created by earlier releases.
+                    setup.SetFixed1080pCap(candidate, false);
                 }
             }
             catch (Exception ex)
@@ -459,6 +460,15 @@ namespace AstroHybrid.App.Services
                     }
                 }
                 env["ASTROHYBRID_EXE"] = chosen;
+            }
+
+            if (settings.Fixed4K || settings.Fixed1080p)
+            {
+                var source = env.TryGetValue("ASTROHYBRID_EXE", out string chosen) ? chosen : "AstroBot.exe";
+                string path = Path.Combine(runHybrid, source);
+                env["ASTROHYBRID_EXE"] = settings.Fixed4K
+                    ? RenderResolutionPatcher.CreateScaled4KVariant(path, settings.RenderScalePercent)
+                    : RenderResolutionPatcher.CreateFixed1080pVariant(path);
             }
 
             // FPS limit

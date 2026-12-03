@@ -11,7 +11,7 @@
 
           <Grid ColumnDefinitions="150,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto"
                 RowSpacing="10">
-            <TextBlock Grid.Row="0" Grid.Column="0" Text="Resolution" Classes="body"
+            <TextBlock Grid.Row="0" Grid.Column="0" Text="Display resolution" Classes="body"
                        VerticalAlignment="Center" />
             <ComboBox Grid.Row="0" Grid.Column="1" x:Name="ResolutionBox" Width="300"
                       HorizontalAlignment="Left" SelectionChanged="OnCommitted" />
@@ -40,6 +40,17 @@
                       IsCheckedChanged="OnCheckCommitted" />
             <TextBlock Grid.Row="9" Grid.Column="1" Classes="muted"
                        Text="Vulkan FIFO presentation when on; immediate presentation when off." />
+            <TextBlock Grid.Row="8" Grid.Column="0" Text="Render profile" Classes="body"
+                       VerticalAlignment="Center" />
+            <ComboBox Grid.Row="8" Grid.Column="1" x:Name="RenderResolutionBox" Width="300"
+                      HorizontalAlignment="Left" SelectionChanged="OnCommitted"
+                      ToolTip.Tip="Choose the game's rendering policy. Presentation follows the display settings." />
+            <StackPanel Grid.Row="9" Grid.ColumnSpan="2" x:Name="RenderScalePanel" Orientation="Horizontal" IsVisible="False">
+              <TextBlock Text="Render scale" Classes="body" Width="150" VerticalAlignment="Center" />
+              <Slider x:Name="RenderScaleSlider" Width="145" Minimum="50" Maximum="100" TickFrequency="1"
+                      IsSnapToTickEnabled="True" ValueChanged="OnRenderScaleChanged" />
+              <TextBlock x:Name="RenderScaleText" Classes="body" Margin="10,0,0,0" VerticalAlignment="Center" />
+            </StackPanel>
           </Grid>
         </StackPanel>
       </Border>

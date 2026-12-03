@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using AstroHybrid.App.Avalonia.Services;
+using AstroHybrid.Tests;
 
 foreach (bool fullscreen in new[] { false, true })
 {
@@ -31,6 +32,16 @@ try
     Directory.CreateDirectory(Path.Combine(backend.HybridDirectory, "libs"));
     foreach (var name in new[] { "AstroBot", "libs/kyty_gpu.so", "libs/libAstroHybridHost.prx" })
         File.WriteAllText(Path.Combine(backend.HybridDirectory, name), "");
+    var settings = new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, Fixed1080p = true };
+    backend.StartGame(settings);
+    if (backend.GameRunning || !backend.StatusMessage.Contains("does not support Fixed 1080p"))
+        throw new Exception("An unsupported game executable should report the fixed resolution mismatch");
+
+    var (original, patched) = RenderResolutionFixture.Create();
+    var originalFile = Path.Combine(backend.HybridDirectory, "AstroBot");
+    File.WriteAllBytes(originalFile, original);
+    var originalMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+    File.SetUnixFileMode(originalFile, originalMode);
     File.WriteAllText(backend.Script, """
 import sys
 import threading
@@ -40,7 +51,7 @@ def emit(stream, prefix):
         print(f"{prefix}{n}", file=stream, flush=True)
 
 if sys.argv[1] == "run":
-    assert sys.argv[sys.argv.index("KYTY_GPU_FULLSCREEN") + 1] == "0"
+    assert sys.argv[sys.argv.index("--exe") + 1] == "AstroBot-Fixed1080p"
     i = sys.argv.index("ASTROHYBRID_DS_SPEAKER_VOLUME")
     assert sys.argv[i+1] == "35"
     assert sys.argv[sys.argv.index("KYTY_GPU_WIDTH")+1] == "1920"
@@ -66,7 +77,7 @@ b.join()
         states.Enqueue(running);
         if (!running) exited.TrySetResult(true);
     };
-    backend.StartGame(new AppSettings { GamePath = root, DirectAudio = false, DsSpeakerVolume = 35, WindowSize = 3 });
+    backend.StartGame(settings);
     await exited.Task.WaitAsync(TimeSpan.FromSeconds(10));
     if (backend.GameRunning || backend.StatusMessage != "Game exited (code 17)")
         throw new Exception("Incorrect game exit state: " + backend.StatusMessage);
@@ -74,6 +85,10 @@ b.join()
         throw new Exception("Invalid game state transition");
     if (!output.Contains("final stdout") || !output.Contains("final stderr"))
         throw new Exception("Final process output was lost");
+    string destination = Path.Combine(backend.HybridDirectory, "AstroBot-Fixed1080p");
+    if (!File.ReadAllBytes(destination).SequenceEqual(patched) || File.GetUnixFileMode(destination) != originalMode ||
+        !File.ReadAllBytes(originalFile).SequenceEqual(original))
+        throw new Exception("The generated executable or its file permissions are incorrect");
 
     var result = await backend.CheckAsync(root).WaitAsync(TimeSpan.FromSeconds(10));
     var lines = result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
