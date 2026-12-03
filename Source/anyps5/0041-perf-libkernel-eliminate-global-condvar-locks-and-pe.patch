@@ -1,0 +1,572 @@
+From d65c02a6351f284a20de0884ca608fbb34d6b2a4 Mon Sep 17 00:00:00 2001
+From: AnyPS5 contributors <noreply@localhost>
+Date: Wed, 2 Dec 2026 20:43:31 -0300
+Subject: [PATCH] perf(libkernel): eliminate global condvar locks and per-wait
+ multimap allocations
+
+---
+ core/libs/prx/libkernel/CMakeLists.txt        |  12 ++
+ .../prx/libkernel/Pthread/include/Pthread.hpp |  16 +-
+ core/libs/prx/libkernel/Pthread/src/Cond.cpp  | 144 +++++++++------
+ core/libs/prx/libkernel/Time/TimedWait.cpp    |   4 +
+ .../prx/libkernel/Time/include/TimedWait.hpp  |   1 +
+ .../libs/tests/GuestPthreadCondContention.cpp | 174 ++++++++++++++++++
+ 6 files changed, 297 insertions(+), 54 deletions(-)
+ create mode 100644 core/libs/tests/GuestPthreadCondContention.cpp
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index 00d8e3a..fc0028e 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -990,6 +990,18 @@ if(BUILD_TESTING)
+         set_tests_properties(guest_pthread_sem PROPERTIES ENVIRONMENT_MODIFICATION
+             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+     endif()
++    add_test_executable(guest_pthread_cond_contention_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadCondContention.cpp)
++    target_include_directories(guest_pthread_cond_contention_tests PRIVATE ${LIBS_INCLUDE_DIR})
++    target_link_libraries(guest_pthread_cond_contention_tests PRIVATE libkernel libc)
++    configure_windows_unwind(guest_pthread_cond_contention_tests)
++    add_test(NAME guest_pthread_cond_contention COMMAND guest_pthread_cond_contention_tests)
++    set_tests_properties(guest_pthread_cond_contention PROPERTIES TIMEOUT 30)
++    if(WIN32)
++        add_test(NAME guest_pthread_cond_contention_coarse COMMAND guest_pthread_cond_contention_tests)
++        set_tests_properties(guest_pthread_cond_contention_coarse PROPERTIES TIMEOUT 30 ENVIRONMENT "APS5_COARSE_TIMED_WAITS=1")
++        set_tests_properties(guest_pthread_cond_contention guest_pthread_cond_contention_coarse PROPERTIES ENVIRONMENT_MODIFICATION
++            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
++    endif()
+     add_test_executable(guest_pthread_cancel_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadCancel.cpp)
+     target_include_directories(guest_pthread_cancel_tests PRIVATE ${LIBS_INCLUDE_DIR})
+     target_link_libraries(guest_pthread_cancel_tests PRIVATE libkernel libc)
+diff --git a/core/libs/prx/libkernel/Pthread/include/Pthread.hpp b/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
+index 813e997..cc809cf 100644
+--- a/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
++++ b/core/libs/prx/libkernel/Pthread/include/Pthread.hpp
+@@ -79,8 +79,22 @@ struct PthreadCondattrPrivate {
+     int _pshared = 0;
+ };
+ 
++struct PthreadCondWaiterNode {
++    Pthread thread = nullptr;
++    PthreadCondWaiterNode* prev = nullptr;
++    PthreadCondWaiterNode* next = nullptr;
++};
++
++struct PthreadCondState {
++    TimedWait::Condition condition;
++    std::mutex waiterMutex;
++    PthreadCondWaiterNode* waiterHead = nullptr;
++    PthreadCondWaiterNode* waiterTail = nullptr;
++};
++
+ struct PthreadCondPrivate {
+-    std::shared_ptr<TimedWait::Condition> _cv = std::make_shared<TimedWait::Condition>();
++    std::shared_ptr<PthreadCondState> _state = std::make_shared<PthreadCondState>();
++    std::shared_ptr<TimedWait::Condition> _cv{_state, &_state->condition};
+     int _clockid = 0;
+ };
+ 
+diff --git a/core/libs/prx/libkernel/Pthread/src/Cond.cpp b/core/libs/prx/libkernel/Pthread/src/Cond.cpp
+index 812809c..2a89999 100644
+--- a/core/libs/prx/libkernel/Pthread/src/Cond.cpp
++++ b/core/libs/prx/libkernel/Pthread/src/Cond.cpp
+@@ -8,13 +8,14 @@
+ #include "prx/libkernel/KernelErrors.hpp"
+ #include "prx/libkernel/Time/include/Time.hpp"
+ #include "prx/libkernel/Time/include/TimedWait.hpp"
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
+-#include <map>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
++#include <shared_mutex>
+ #include <stdexcept>
+ #include <thread>
+ #include <utility>
+@@ -22,9 +23,20 @@
+ namespace {
+ 
+ constexpr int sceTimedOut = static_cast<int>(0x8002003cu);
+-std::mutex& InitializationMutex() {
+-    static std::mutex mutex;
+-    return mutex;
++
++// Sharded read-write locks keyed by PthreadCond* slot address so Signal/Broadcast/Wait on
++// distinct or already-initialized condition variables run concurrently without bouncing a single
++// global mutex, while Init/Destroy/lazy-init remain mutually exclusive for the same slot.
++struct alignas(64) CondLockShard {
++    std::shared_mutex mutex;
++};
++
++constexpr std::size_t COND_LOCK_SHARDS = 64;
++
++std::shared_mutex& InitializationMutexFor(const PthreadCond* cond) {
++    static std::array<CondLockShard, COND_LOCK_SHARDS> shards;
++    const auto hash = reinterpret_cast<std::uintptr_t>(cond) * 0x9E3779B97F4A7C15ULL;
++    return shards[(hash >> 58) & (COND_LOCK_SHARDS - 1)].mutex;
+ }
+ 
+ PthreadCond destroyedCond() {
+@@ -40,8 +52,6 @@ PthreadMutex adaptiveInitializer() {
+ }
+ 
+ PthreadCond resolveLocked(PthreadCond* cond) {
+-    if (!cond)
+-        throw std::invalid_argument("Condition variable pointer is null");
+     std::atomic_ref<PthreadCond> slot(*cond);
+     auto current = slot.load(std::memory_order_acquire);
+     if (current == destroyedCond())
+@@ -53,40 +63,64 @@ PthreadCond resolveLocked(PthreadCond* cond) {
+     return current;
+ }
+ 
+-std::shared_ptr<TimedWait::Condition> resolveCond(PthreadCond* cond, int* clockId = nullptr) {
+-    std::lock_guard lock(InitializationMutex());
++std::shared_ptr<PthreadCondState> resolveCond(PthreadCond* cond, int* clockId = nullptr) {
++    if (!cond)
++        throw std::invalid_argument("Condition variable pointer is null");
++    auto& shard = InitializationMutexFor(cond);
++    {
++        std::shared_lock lock(shard);
++        const auto current = std::atomic_ref<PthreadCond>(*cond).load(std::memory_order_acquire);
++        if (current == destroyedCond())
++            return nullptr;
++        if (current) {
++            if (clockId) *clockId = current->_clockid;
++            return current->_state;
++        }
++    }
++    std::unique_lock lock(shard);
+     const auto current = resolveLocked(cond);
+     if (!current)
+         return nullptr;
+     if (clockId) *clockId = current->_clockid;
+-    return current->_cv;
++    return current->_state;
+ }
+ 
+-std::mutex& WaiterMutex() {
+-    static std::mutex mutex;
+-    return mutex;
+-}
++// Stack-allocated intrusive waiter registration for scePthreadCondSignalto: zero heap allocations
++// and per-condvar locking instead of a global multimap mutex.
++class ScopedCondWaiter {
++public:
++    ScopedCondWaiter(PthreadCondState& state, Pthread thread) : _state(state) {
++        _node.thread = thread;
++        std::lock_guard lock(_state.waiterMutex);
++        _node.prev = _state.waiterTail;
++        _node.next = nullptr;
++        if (_state.waiterTail) _state.waiterTail->next = &_node;
++        else _state.waiterHead = &_node;
++        _state.waiterTail = &_node;
++    }
+ 
+-std::multimap<const TimedWait::Condition*, Pthread>& Waiters() {
+-    static std::multimap<const TimedWait::Condition*, Pthread> waiters;
+-    return waiters;
+-}
++    ~ScopedCondWaiter() {
++        std::lock_guard lock(_state.waiterMutex);
++        if (_node.prev) _node.prev->next = _node.next;
++        else if (_state.waiterHead == &_node) _state.waiterHead = _node.next;
++        if (_node.next) _node.next->prev = _node.prev;
++        else if (_state.waiterTail == &_node) _state.waiterTail = _node.prev;
++        _node.prev = nullptr;
++        _node.next = nullptr;
++    }
+ 
+-std::multimap<const TimedWait::Condition*, Pthread>::iterator AddWaiter(const TimedWait::Condition* condition) {
+-    std::lock_guard lock(WaiterMutex());
+-    return Waiters().emplace(condition, scePthreadSelf());
+-}
++    ScopedCondWaiter(const ScopedCondWaiter&) = delete;
++    ScopedCondWaiter& operator=(const ScopedCondWaiter&) = delete;
+ 
+-void RemoveWaiter(std::multimap<const TimedWait::Condition*, Pthread>::iterator waiter) {
+-    std::lock_guard lock(WaiterMutex());
+-    Waiters().erase(waiter);
+-}
++private:
++    PthreadCondState& _state;
++    PthreadCondWaiterNode _node;
++};
+ 
+-bool IsWaiting(const TimedWait::Condition* condition, Pthread thread) {
+-    std::lock_guard lock(WaiterMutex());
+-    const auto [first, last] = Waiters().equal_range(condition);
+-    for (auto waiter = first; waiter != last; ++waiter)
+-        if (waiter->second == thread) return true;
++bool IsWaiting(PthreadCondState& state, Pthread thread) {
++    std::lock_guard lock(state.waiterMutex);
++    for (auto* node = state.waiterHead; node != nullptr; node = node->next)
++        if (node->thread == thread) return true;
+     return false;
+ }
+ 
+@@ -115,17 +149,17 @@ struct WakingLock {
+     }
+ };
+ 
+-int finishWait(std::shared_ptr<TimedWait::Condition>& condition, bool timedOut) {
++int finishWait(std::shared_ptr<PthreadCondState>& state, bool timedOut) {
+     if (ThreadCancel::Requested()) {
+-        condition->NotifyOne();
+-        condition.reset();
++        state->condition.NotifyOne();
++        state.reset();
+         scePthreadExit(GUEST_CANCELED);
+     }
+     return timedOut ? sceTimedOut : 0;
+ }
+ 
+-int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mutex, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
+-    if (!condition)
++int waitUntil(std::shared_ptr<PthreadCondState> state, PthreadMutex* mutex, std::optional<std::uint64_t> deadlineNanos, const void* caller) {
++    if (!state)
+         return SCE_KERNEL_ERROR_EINVAL;
+     PthreadMutex m = nullptr;
+     if (const int error = mutexOwnership(mutex, &m))
+@@ -144,25 +178,27 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
+         m->_owner.store(std::thread::id{}, std::memory_order_release);
+         for (int level = 1; level < previousCount; ++level)
+             m->_rmtx.unlock();
+-        const auto waiter = AddWaiter(condition.get());
+-        timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
+-        RemoveWaiter(waiter);
++        {
++            ScopedCondWaiter waiter(*state, scePthreadSelf());
++            timedOut = !ThreadCancel::Wait(state->condition, lock, deadlineNanos);
++        }
+         for (int level = 1; level < previousCount; ++level)
+             m->_rmtx.lock();
+         m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
+         m->_count = previousCount;
+         lock.release();
+-        return finishWait(condition, timedOut);
++        return finishWait(state, timedOut);
+     }
+     WakingLock<std::timed_mutex> waking{m, m->_mtx};
+     std::unique_lock lock(waking, std::adopt_lock);
+     m->_owner.store(std::thread::id{}, std::memory_order_release);
+-    const auto waiter = AddWaiter(condition.get());
+-    timedOut = !ThreadCancel::Wait(*condition, lock, deadlineNanos);
+-    RemoveWaiter(waiter);
++    {
++        ScopedCondWaiter waiter(*state, scePthreadSelf());
++        timedOut = !ThreadCancel::Wait(state->condition, lock, deadlineNanos);
++    }
+     m->_owner.store(std::this_thread::get_id(), std::memory_order_release);
+     lock.release();
+-    return finishWait(condition, timedOut);
++    return finishWait(state, timedOut);
+ }
+ 
+ }
+@@ -170,18 +206,20 @@ int waitUntil(std::shared_ptr<TimedWait::Condition> condition, PthreadMutex* mut
+ int CondOperations::AbsoluteTimedwait(PthreadCond* cond, PthreadMutex* mutex, const KernelTimespec* abstime) {
+     KernelUseconds usec = 0;
+     int clockId = 0;
+-    auto condition = resolveCond(cond, &clockId);
+-    if (!condition)
++    auto state = resolveCond(cond, &clockId);
++    if (!state)
+         return SCE_KERNEL_ERROR_EINVAL;
+     if (!PosixThread::RelativeMicroseconds(clockId, abstime, &usec))
+         throw std::invalid_argument("Invalid absolute condition variable timeout");
+-    return waitUntil(std::move(condition), mutex, TimedWait::DeadlineNanos(usec), __builtin_return_address(0));
++    return waitUntil(std::move(state), mutex, TimedWait::DeadlineNanos(usec), __builtin_return_address(0));
+ }
+ 
+ int CondOperations::SetName(PthreadCond* cond, const char* name) {
++    if (!cond)
++        throw std::invalid_argument("Condition variable pointer is null");
+     if (!name)
+         throw std::invalid_argument("Condition variable name is null");
+-    std::lock_guard lock(InitializationMutex());
++    std::unique_lock lock(InitializationMutexFor(cond));
+     const auto current = resolveLocked(cond);
+     if (!current)
+         return SCE_KERNEL_ERROR_EINVAL;
+@@ -218,7 +256,7 @@ int APS5_VABI scePthreadCondInit(PthreadCond* cond, const PthreadCondattr* attr,
+     auto replacement = std::make_unique<PthreadCondPrivate>();
+     if (attr && *attr)
+         replacement->_clockid = (*attr)->_clockid;
+-    std::lock_guard lock(InitializationMutex());
++    std::unique_lock lock(InitializationMutexFor(cond));
+     std::atomic_ref<PthreadCond>(*cond).store(replacement.release(), std::memory_order_release);
+     return 0;
+ }
+@@ -226,7 +264,7 @@ int APS5_VABI scePthreadCondInit(PthreadCond* cond, const PthreadCondattr* attr,
+ int APS5_VABI scePthreadCondDestroy(PthreadCond* cond) {
+     if (!cond)
+         throw std::invalid_argument("Condition variable pointer is null");
+-    std::lock_guard lock(InitializationMutex());
++    std::unique_lock lock(InitializationMutexFor(cond));
+     if (*cond == destroyedCond())
+         return SCE_KERNEL_ERROR_EINVAL;
+     if (*cond == nullptr)
+@@ -240,7 +278,7 @@ int APS5_VABI scePthreadCondSignal(PthreadCond* cond) {
+     const auto resolved = resolveCond(cond);
+     if (!resolved)
+         return SCE_KERNEL_ERROR_EINVAL;
+-    resolved->NotifyOne();
++    resolved->condition.NotifyOne();
+     return 0;
+ }
+ 
+@@ -248,7 +286,7 @@ int APS5_VABI scePthreadCondBroadcast(PthreadCond* cond) {
+     const auto resolved = resolveCond(cond);
+     if (!resolved)
+         return SCE_KERNEL_ERROR_EINVAL;
+-    resolved->NotifyAll();
++    resolved->condition.NotifyAll();
+     return 0;
+ }
+ 
+@@ -256,9 +294,9 @@ int APS5_VABI scePthreadCondSignalto(PthreadCond* cond, Pthread thread) {
+     const auto resolved = resolveCond(cond);
+     if (!resolved || !thread)
+         return SCE_KERNEL_ERROR_EINVAL;
+-    if (!IsWaiting(resolved.get(), thread))
++    if (!IsWaiting(*resolved, thread))
+         return SCE_KERNEL_ERROR_EPERM;
+-    resolved->NotifyAll();
++    resolved->condition.NotifyAll();
+     return 0;
+ }
+ 
+diff --git a/core/libs/prx/libkernel/Time/TimedWait.cpp b/core/libs/prx/libkernel/Time/TimedWait.cpp
+index 20223fd..bc2e5ca 100644
+--- a/core/libs/prx/libkernel/Time/TimedWait.cpp
++++ b/core/libs/prx/libkernel/Time/TimedWait.cpp
+@@ -233,6 +233,7 @@ Waiter* Condition::enqueue() {
+     if (tail) tail->next = waiter;
+     else head = waiter;
+     tail = waiter;
++    queuedCount.fetch_add(1, std::memory_order_seq_cst);
+     return waiter;
+ }
+ 
+@@ -244,6 +245,7 @@ void Condition::unlink(Waiter* waiter) {
+     waiter->previous = nullptr;
+     waiter->next = nullptr;
+     waiter->queued = false;
++    queuedCount.fetch_sub(1, std::memory_order_release);
+ }
+ 
+ void Condition::waitSignal(Waiter* waiter) {
+@@ -271,6 +273,7 @@ void Condition::NotifyOne() {
+         coarse.notify_one();
+         return;
+     }
++    if (queuedCount.load(std::memory_order_seq_cst) == 0) return;
+     std::lock_guard lock(queueLock);
+     Waiter* waiter = head;
+     if (!waiter) return;
+@@ -283,6 +286,7 @@ void Condition::NotifyAll() {
+         coarse.notify_all();
+         return;
+     }
++    if (queuedCount.load(std::memory_order_seq_cst) == 0) return;
+     std::lock_guard lock(queueLock);
+     while (Waiter* waiter = head) {
+         unlink(waiter);
+diff --git a/core/libs/prx/libkernel/Time/include/TimedWait.hpp b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+index 9ad4e09..765b3aa 100644
+--- a/core/libs/prx/libkernel/Time/include/TimedWait.hpp
++++ b/core/libs/prx/libkernel/Time/include/TimedWait.hpp
+@@ -135,6 +135,7 @@ private:
+     std::mutex queueLock;
+     Waiter* head = nullptr;
+     Waiter* tail = nullptr;
++    std::atomic<std::uint32_t> queuedCount{0};
+ #endif
+     std::condition_variable_any coarse;
+ };
+diff --git a/core/libs/tests/GuestPthreadCondContention.cpp b/core/libs/tests/GuestPthreadCondContention.cpp
+new file mode 100644
+index 0000000..730f194
+--- /dev/null
++++ b/core/libs/tests/GuestPthreadCondContention.cpp
+@@ -0,0 +1,174 @@
++#include "prx/libkernel/include/Api.hpp"
++#include "prx/libkernel/KernelErrors.hpp"
++#include "prx/libkernel/Pthread/include/Cond.hpp"
++#include "prx/libkernel/Pthread/include/Mutex.hpp"
++#include "prx/libkernel/Pthread/include/Pthread.hpp"
++#include "SceTypes.hpp"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <thread>
++#include <vector>
++
++namespace {
++
++void Require(bool ok, const char* msg) {
++    if (!ok) {
++        std::fprintf(stderr, "GuestPthreadCondContention FAILED: %s\n", msg);
++        std::fflush(stderr);
++        std::abort();
++    }
++}
++
++void TestSignaltoIntrusiveWaiters() {
++    PthreadMutex mutex = nullptr;
++    PthreadCond cond = nullptr;
++    Require(scePthreadMutexInit(&mutex, nullptr, nullptr) == 0, "mutex init");
++    Require(scePthreadCondInit(&cond, nullptr, nullptr) == 0, "cond init");
++
++    const Pthread mainThread = scePthreadSelf();
++    Require(scePthreadCondSignalto(&cond, mainThread) == SCE_KERNEL_ERROR_EPERM,
++            "signalto must return EPERM when thread is not waiting");
++
++    std::atomic<Pthread> waiter1{nullptr};
++    std::atomic<Pthread> waiter2{nullptr};
++    std::atomic<bool> ready{false};
++    std::atomic<int> woke{0};
++
++    auto waitFn = [&](std::atomic<Pthread>& slot) {
++        slot.store(scePthreadSelf(), std::memory_order_release);
++        Require(scePthreadMutexLock(&mutex) == 0, "waiter lock");
++        while (!ready.load(std::memory_order_acquire)) {
++            Require(scePthreadCondWait(&cond, &mutex) == 0, "waiter cond wait");
++        }
++        woke.fetch_add(1, std::memory_order_relaxed);
++        Require(scePthreadMutexUnlock(&mutex) == 0, "waiter unlock");
++    };
++
++    std::thread t1(waitFn, std::ref(waiter1));
++    std::thread t2(waitFn, std::ref(waiter2));
++
++    // Wait until both threads are registered in the intrusive waiter list.
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++    while (std::chrono::steady_clock::now() < deadline) {
++        const Pthread p1 = waiter1.load(std::memory_order_acquire);
++        const Pthread p2 = waiter2.load(std::memory_order_acquire);
++        if (p1 && p2) {
++            Require(scePthreadMutexLock(&mutex) == 0, "main lock");
++            ready.store(true, std::memory_order_release);
++            const int r1 = scePthreadCondSignalto(&cond, p1);
++            Require(scePthreadMutexUnlock(&mutex) == 0, "main unlock");
++            if (r1 == 0) {
++                break;
++            }
++            // Waiter hadn't entered wait list yet; reset ready and retry briefly.
++            Require(scePthreadMutexLock(&mutex) == 0, "main relock");
++            ready.store(false, std::memory_order_release);
++            Require(scePthreadMutexUnlock(&mutex) == 0, "main reunlock");
++        }
++        std::this_thread::yield();
++    }
++
++    t1.join();
++    t2.join();
++    Require(woke.load(std::memory_order_relaxed) == 2, "both waiters must wake");
++    Require(scePthreadCondSignalto(&cond, waiter1.load()) == SCE_KERNEL_ERROR_EPERM,
++            "signalto after wake must return EPERM (clean unlink)");
++    Require(scePthreadCondSignalto(&cond, waiter2.load()) == SCE_KERNEL_ERROR_EPERM,
++            "signalto after wake must return EPERM for second waiter");
++
++    Require(scePthreadCondDestroy(&cond) == 0, "cond destroy");
++    Require(scePthreadMutexDestroy(&mutex) == 0, "mutex destroy");
++}
++
++void TestConcurrentShardedPingPong() {
++    constexpr int PAIRS = 4;
++    constexpr int ROUNDS = 2000;
++
++    struct Pair {
++        PthreadMutex mutex = nullptr;
++        PthreadCond cond = nullptr;
++        int turn = 0;
++        int completed = 0;
++    };
++    Pair pairs[PAIRS];
++    for (int i = 0; i < PAIRS; ++i) {
++        Require(scePthreadMutexInit(&pairs[i].mutex, nullptr, nullptr) == 0, "pair mutex init");
++        Require(scePthreadCondInit(&pairs[i].cond, nullptr, nullptr) == 0, "pair cond init");
++        // Exercise empty-queue NotifyOne / NotifyAll fast path before any waiter exists.
++        Require(scePthreadCondSignal(&pairs[i].cond) == 0, "empty signal");
++        Require(scePthreadCondBroadcast(&pairs[i].cond) == 0, "empty broadcast");
++    }
++
++    std::vector<std::thread> threads;
++    for (int i = 0; i < PAIRS; ++i) {
++        threads.emplace_back([&, i] {
++            auto& p = pairs[i];
++            for (int r = 1; r <= ROUNDS; ++r) {
++                Require(scePthreadMutexLock(&p.mutex) == 0, "prod lock");
++                while (p.completed < r - 1) {
++                    Require(scePthreadCondWait(&p.cond, &p.mutex) == 0, "prod wait");
++                }
++                p.turn = r;
++                if ((r & 7) == 0) {
++                    Require(scePthreadCondBroadcast(&p.cond) == 0, "prod broadcast");
++                } else {
++                    Require(scePthreadCondSignal(&p.cond) == 0, "prod signal");
++                }
++                Require(scePthreadMutexUnlock(&p.mutex) == 0, "prod unlock");
++            }
++        });
++        threads.emplace_back([&, i] {
++            auto& p = pairs[i];
++            for (int r = 1; r <= ROUNDS; ++r) {
++                Require(scePthreadMutexLock(&p.mutex) == 0, "cons lock");
++                while (p.turn < r) {
++                    Require(scePthreadCondWait(&p.cond, &p.mutex) == 0, "cons wait");
++                }
++                p.completed = r;
++                Require(scePthreadCondSignal(&p.cond) == 0, "cons signal");
++                Require(scePthreadMutexUnlock(&p.mutex) == 0, "cons unlock");
++            }
++        });
++    }
++    for (auto& t : threads) t.join();
++
++    for (int i = 0; i < PAIRS; ++i) {
++        Require(pairs[i].completed == ROUNDS, "all ping-pong rounds must complete");
++        Require(scePthreadCondDestroy(&pairs[i].cond) == 0, "pair cond destroy");
++        Require(scePthreadMutexDestroy(&pairs[i].mutex) == 0, "pair mutex destroy");
++    }
++}
++
++void TestLazyInitAndDestroy() {
++    PthreadCond lazyCond = nullptr;
++    std::vector<std::thread> racers;
++    for (int i = 0; i < 4; ++i) {
++        racers.emplace_back([&] {
++            for (int k = 0; k < 200; ++k) {
++                Require(scePthreadCondSignal(&lazyCond) == 0, "lazy signal");
++            }
++        });
++    }
++    for (auto& t : racers) t.join();
++    Require(lazyCond != nullptr, "lazy init must populate slot");
++    Require(scePthreadCondDestroy(&lazyCond) == 0, "lazy cond destroy");
++    Require(scePthreadCondSignal(&lazyCond) == SCE_KERNEL_ERROR_EINVAL,
++            "signal on destroyed cond must return EINVAL");
++    Require(scePthreadCondBroadcast(&lazyCond) == SCE_KERNEL_ERROR_EINVAL,
++            "broadcast on destroyed cond must return EINVAL");
++    Require(scePthreadCondDestroy(&lazyCond) == SCE_KERNEL_ERROR_EINVAL,
++            "double destroy must return EINVAL");
++}
++
++} // namespace
++
++int main() {
++    TestSignaltoIntrusiveWaiters();
++    TestConcurrentShardedPingPong();
++    TestLazyInitAndDestroy();
++    std::puts("GuestPthreadCondContention: all passed");
++    return 0;
++}
+-- 
+2.56.1.windows.2
+
