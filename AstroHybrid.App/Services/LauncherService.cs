@@ -60,7 +60,7 @@ namespace AstroHybrid.App.Services
             var selectedGpuName = hardware?.SelectedGpu?.Name;
             var envVars = await Task.Run(() => BuildEnvironmentVariables(launchSettings, selectedGpuName, hardware?.SelectedGpu?.Vendor));
 
-            if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars)))
+            if (await Task.Run(() => ShaderPrep.Needed(runHybridPath, envVars, ReadLaunchEnvironment(envVars))))
             {
                 bool proceed = true;
                 var app = Application.Current;
@@ -135,41 +135,21 @@ namespace AstroHybrid.App.Services
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            // Apply the same runtime preset as Run-AstroHybrid.bat (u59-preset.json) so precompiled
-            // shaders and pipelines match the gameplay SPIR-V codegen hash (issue #254).
-            var presetPath = Path.Combine(runHybridPath, "u59-preset.json");
-            if (File.Exists(presetPath))
+            // Prepare with the environment the game starts with, so precompiled shaders and pipelines
+            // match the gameplay SPIR-V codegen (issue #254): Kyty keys its program cache on every KYTY_*
+            // codegen switch, including defaults that only Run-AstroHybrid.bat sets.
+            var launchEnvironment = await Task.Run(() => ReadLaunchEnvironment(variables));
+            if (launchEnvironment != null)
             {
-                try
+                foreach (var kvp in launchEnvironment)
                 {
-                    var preset = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(presetPath));
-                    if (preset != null)
-                    {
-                        foreach (var kvp in preset)
-                        {
-                            if (!psi.EnvironmentVariables.ContainsKey(kvp.Key))
-                                psi.EnvironmentVariables[kvp.Key] = kvp.Value;
-                        }
-                    }
+                    psi.EnvironmentVariables[kvp.Key] = kvp.Value;
                 }
-                catch { }
             }
-            var package = GameSetup.ReadApp0Image(runHybridPath);
-            if (!psi.EnvironmentVariables.ContainsKey("APS5_APP0_IMAGE") && package != null)
-                psi.EnvironmentVariables["APS5_APP0_IMAGE"] = package;
-            var aliasesPath = Path.Combine(runHybridPath, "app0-aliases.txt");
-            if (!psi.EnvironmentVariables.ContainsKey("APS5_PATH_ALIASES") && File.Exists(aliasesPath))
+            else
             {
-                try
-                {
-                    var aliases = File.ReadAllText(aliasesPath).Trim();
-                    if (!string.IsNullOrEmpty(aliases)) psi.EnvironmentVariables["APS5_PATH_ALIASES"] = aliases;
-                }
-                catch { }
-            }
-            foreach (var kvp in variables)
-            {
-                psi.EnvironmentVariables[kvp.Key] = kvp.Value;
+                AppendDebugLog("Shader preparation: could not read the environment of Run-AstroHybrid.bat; using u59-preset.json and the launcher settings.");
+                ApplyPresetEnvironment(psi, runHybridPath, variables);
             }
             psi.EnvironmentVariables["APS5_GPU_ENGINE"] = "kyty";
             psi.EnvironmentVariables["KYTY_GPU_HOST_MODULE"] = "astrohybrid_host.dll";
@@ -208,11 +188,96 @@ namespace AstroHybrid.App.Services
                 // cache is complete even when the process then fails during teardown (seen: 0xC0000409).
                 if (process.ExitCode != 0)
                     AppendDebugLog($"Shader preparation finished but the helper exited with {process.ExitCode} while closing; cache kept.");
-                ShaderPrep.MarkDone(runHybridPath, variables);
+                ShaderPrep.MarkDone(runHybridPath, variables, launchEnvironment);
                 return ShaderPrep.Result.Done;
             }
             AppendDebugLog($"Shader preparation did not complete (exit {process.ExitCode}, done={sawDone}).");
             return ShaderPrep.Result.Failed;
+        }
+
+        // The environment Run-AstroHybrid.bat starts the game with: its defaults and u59-preset.cmd applied
+        // over these variables (ShaderPrep.PrintEnvironmentVariable). Null when the batch file is missing,
+        // fails or takes longer than 15 s. cmd /u writes "set" as UTF-16, so paths keep every character.
+        internal Dictionary<string, string>? ReadLaunchEnvironment(IReadOnlyDictionary<string, string> variables)
+        {
+            var batPath = Path.Combine(_rootDirectory, "Run-AstroHybrid.bat");
+            try
+            {
+                // A batch file without the print switch (older or edited) would start the game instead.
+                if (!File.Exists(batPath) || !File.ReadAllText(batPath).Contains(ShaderPrep.PrintEnvironmentVariable))
+                    return null;
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/u /c \"{batPath}\"",
+                    WorkingDirectory = _rootDirectory,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = System.Text.Encoding.Unicode
+                };
+                foreach (var kvp in variables)
+                {
+                    psi.EnvironmentVariables[kvp.Key] = kvp.Value;
+                }
+                psi.EnvironmentVariables[ShaderPrep.PrintEnvironmentVariable] = "1";
+                using var process = new Process { StartInfo = psi };
+                if (!process.Start()) return null;
+                process.ErrorDataReceived += (s, e) => { };
+                process.BeginErrorReadLine();
+                var output = process.StandardOutput.ReadToEndAsync();
+                if (!output.Wait(TimeSpan.FromSeconds(15)) || !process.WaitForExit(15000))
+                {
+                    try { process.Kill(); } catch { }
+                    return null;
+                }
+                if (process.ExitCode != 0) return null;
+                var environment = ShaderPrep.ParseEnvironment(output.Result.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None));
+                // The batch file sets KYTY_GPU_HOST_MODULE before it prints: without it the print ran too early.
+                return environment.ContainsKey("KYTY_GPU_HOST_MODULE") ? environment : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // Fallback when the batch file's environment cannot be read: the runtime preset (u59-preset.json,
+        // the source of u59-preset.cmd), the path aliases and the launcher's variables.
+        private static void ApplyPresetEnvironment(ProcessStartInfo psi, string runHybridPath, IReadOnlyDictionary<string, string> variables)
+        {
+            var presetPath = Path.Combine(runHybridPath, "u59-preset.json");
+            if (File.Exists(presetPath))
+            {
+                try
+                {
+                    var preset = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(presetPath));
+                    if (preset != null)
+                    {
+                        foreach (var kvp in preset)
+                        {
+                            if (!psi.EnvironmentVariables.ContainsKey(kvp.Key))
+                                psi.EnvironmentVariables[kvp.Key] = kvp.Value;
+                        }
+                    }
+                }
+                catch { }
+            }
+            var aliasesPath = Path.Combine(runHybridPath, "app0-aliases.txt");
+            if (!psi.EnvironmentVariables.ContainsKey("APS5_PATH_ALIASES") && File.Exists(aliasesPath))
+            {
+                try
+                {
+                    var aliases = File.ReadAllText(aliasesPath).Trim();
+                    if (!string.IsNullOrEmpty(aliases)) psi.EnvironmentVariables["APS5_PATH_ALIASES"] = aliases;
+                }
+                catch { }
+            }
+            foreach (var kvp in variables)
+            {
+                psi.EnvironmentVariables[kvp.Key] = kvp.Value;
+            }
         }
 
         public async Task<int> LaunchGameWithDlssAsync(AppSettings settings, HardwareInfo? hardware = null)

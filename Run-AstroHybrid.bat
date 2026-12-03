@@ -84,6 +84,15 @@ if not "%ASTROHYBRID_DRAW_PREP_TUNING%"=="0" (
 if not defined ASTROHYBRID_PRIORITY set ASTROHYBRID_PRIORITY=abovenormal
 if not defined KYTY_GPU_WIDTH set KYTY_GPU_WIDTH=1920
 if not defined KYTY_GPU_HEIGHT set KYTY_GPU_HEIGHT=1080
+rem Shader preparation (launcher, ShaderPrep.cs): ASTROHYBRID_PRINT_ENV=1 prints the environment the game
+rem would start with and returns without starting it. The launcher prepares shaders with exactly these
+rem variables, so the prepared caches are the ones the game opens: Kyty drops a program cache written
+rem under any other KYTY_* codegen switch values, and pipelines built from other SPIR-V never match.
+rem Keep this after every default above.
+if "%ASTROHYBRID_PRINT_ENV%"=="1" (
+  set
+  exit /b 0
+)
 if not exist "%ROOT%Logs" mkdir "%ROOT%Logs"
 set "ASTROHYBRID_EXTRA_ARGS="
 if "%ASTROHYBRID_SKIP_INTRO%"=="1" set "ASTROHYBRID_EXTRA_ARGS=-skipIntro"
