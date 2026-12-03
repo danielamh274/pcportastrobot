@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Subject: [PATCH] fix(present): pace the frame limit by vblanks when flips wait
+ for a vblank
+
+With VSync on (Mailbox or FIFO) the present thread flips only at its virtual
+vblank, and ASTROHYBRID_FPS_LIMIT decided whether a vblank may flip by comparing
+the vblank's QPC tick with a due tick it computed on its own. The two clocks
+disagree by construction: the vblank period is frequency / refresh rounded down
+and the limiter interval is frequency / limit rounded up, and the vblank timer
+(a high-resolution waitable timer) wakes with tens to hundreds of microseconds of
+jitter. Whenever the vblank that should flip woke a few ticks before the due
+tick, the flip waited one more vblank:
+
+Measured with a replica of this loop (same QPC arithmetic, same waitable-timer
+sleep, a flip always ready) on a Ryzen 7 9700X / Windows 11 (QPC 10 MHz), 60 s per run:
+
+- 30 FPS limit (the launcher default) with VSync on: 136 and 197 of ~1,700
+  frames took 50 ms (28.9 and 28.4 FPS average, 1 % low 19.9 FPS, frame-time
+  standard deviation 4.5-5.3 ms), in bursts between clean stretches;
+- 60 FPS limit: 294 frames of 33 ms per minute (55.1 FPS average);
+- 35, 45, 50 and 55 FPS limits: every flip is "late" against the 60 Hz grid, the
+  cadence restarts each time, and all four run at 30 FPS.
+
+Where flips happen only at vblanks, the limit is now a vblank pattern
+(vblankFrameLimit.h): each vblank adds `limit` credit and a vblank holding
+`refresh` credit may flip. 30 of 60 flips every second vblank, 45 of 60 three of
+every four, a limit at or above the refresh rate every vblank; nothing is
+compared at tick resolution, so nothing drifts. A slot without a ready flip keeps
+one slot of credit: the late frame flips at the next vblank and the pattern
+restarts after it, so no catch-up burst follows (the property the due-time
+cadence's restart provides).
+
+With the vblank pattern the same replica runs 30.00 FPS with no late frame (1 %
+low 29.6 FPS, standard deviation 0.22 ms), 60.00 at a 60 limit, and 35.01, 45.03,
+50.04 and 55.06 FPS at the other limits (one- and two-vblank gaps, as any 60 Hz
+vsync shows those rates).
+
+ASTROHYBRID_FPS_VBLANK_PACING (live switch, default on) selects the vblank
+pattern; =0 restores the due-time cadence at vblanks, so both can be compared in
+one build. Immediate presentation with a limit presents between vblanks on the
+absolute timeline and keeps the due-time cadence either way, and
+ASTROHYBRID_FPS_PACING=0 still restores the older restart-every-present limiter.
+
+Tests: vblank_frame_limit_tests (patterns of 30/35/45/50/55/60/90/120/240 of
+60 Hz and 40 of 120 Hz, exact long-run rates, late-frame restart without burst,
+credit cap, reset).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                               |   6 +
+ src/graphics/presentation/vblankFrameLimit.h |  48 +++++++
+ src/graphics/presentation/videoOut.cpp       |  36 ++++-
+ tests/VblankFrameLimitTests.cpp              | 137 +++++++++++++++++++
+ 4 files changed, 224 insertions(+), 3 deletions(-)
+ create mode 100644 src/graphics/presentation/vblankFrameLimit.h
+ create mode 100644 tests/VblankFrameLimitTests.cpp
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 699a5ab..a2bdbfb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1053,6 +1053,10 @@ target_include_directories(clear_register_decode_tests PRIVATE ${inc_headers})
+ add_executable(host_input_pulse_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostInputPulseTests.cpp")
+ target_include_directories(host_input_pulse_tests PRIVATE "${KYTY_SOURCE_DIR}")
+ 
++# ASTROHYBRID_FPS_LIMIT at the virtual vblank: the vblank pattern (presentation/vblankFrameLimit.h).
++add_executable(vblank_frame_limit_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/VblankFrameLimitTests.cpp")
++target_include_directories(vblank_frame_limit_tests PRIVATE "${KYTY_SOURCE_DIR}")
++
+ add_executable(eop_timestamp_tests EXCLUDE_FROM_ALL
+ 	"${KYTY_TESTS_DIR}/EopTimestampTests.cpp"
+ )
+@@ -1214,6 +1218,7 @@ if(BUILD_TESTING)
+ 	add_test(NAME draw_prep COMMAND $<TARGET_FILE:draw_prep_tests>)
+ 	add_test(NAME eop_timestamp COMMAND $<TARGET_FILE:eop_timestamp_tests>)
+ 	add_test(NAME host_input_pulse COMMAND $<TARGET_FILE:host_input_pulse_tests>)
++	add_test(NAME vblank_frame_limit COMMAND $<TARGET_FILE:vblank_frame_limit_tests>)
+ 	add_test(NAME repeat_trace COMMAND $<TARGET_FILE:repeat_trace_tests>)
+ 	add_test(NAME binding_path COMMAND $<TARGET_FILE:binding_path_tests>)
+ 	add_test(NAME cp_recorder COMMAND $<TARGET_FILE:cp_recorder_tests>)
+@@ -2504,6 +2509,7 @@ if(BUILD_TESTING)
+ 		ces_tests
+ 		save_data_dialog_tests
+ 		http_uri_parse_tests
++		vblank_frame_limit_tests
+ 	)
+ endif()
+ 
+diff --git a/src/graphics/presentation/vblankFrameLimit.h b/src/graphics/presentation/vblankFrameLimit.h
+new file mode 100644
+index 0000000..9aa7bcb
+--- /dev/null
++++ b/src/graphics/presentation/vblankFrameLimit.h
+@@ -0,0 +1,48 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_VBLANKFRAMELIMIT_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_VBLANKFRAMELIMIT_H_
++
++#include <algorithm>
++#include <cstdint>
++
++namespace Libs::VideoOut {
++
++// The frame-rate limit (ASTROHYBRID_FPS_LIMIT) where flips are presented only at the virtual vblank
++// (videoOut.cpp PresentThread: the default timeline, and KYTY_PRESENT_ABS_VBLANK outside Immediate).
++// The limit is a pattern of vblanks: `limit` flips every `refresh` vblanks (30 of 60: every second
++// vblank; 45 of 60: three of every four; a limit at or above the refresh rate: every vblank). Each
++// vblank adds `limit` credit and a vblank holding `refresh` credit may flip, spending it.
++//
++// Counting vblanks replaces a comparison of the vblank's timer tick with a due tick that the limiter
++// computed on its own (frequency / limit rounded up, while the vblank period is frequency / refresh
++// rounded down): the vblank that should flip often woke a few ticks before the due tick and the flip
++// waited one more vblank. At the launcher's default (30 FPS, VSync on) that was a 50 ms frame every
++// second or two, at 60 FPS a 33 ms frame several times a second, and 35-55 FPS limits ran at 30.
++//
++// A slot that finds no ready flip keeps its credit, capped at one slot: the late frame then flips at the
++// next vblank and the pattern restarts after it, so the frame after it cannot follow in a catch-up burst
++// (what ASTROHYBRID_FPS_PACING's restart after a late frame does in the tick-based cadence).
++class VblankFrameLimit {
++public:
++	// Called at every vblank, before trying to flip: whether this vblank may flip.
++	[[nodiscard]] bool Advance(uint32_t limit, uint32_t refresh) {
++		m_credit = std::min<uint64_t>(m_credit + limit, uint64_t {refresh} + limit);
++		return m_credit >= refresh;
++	}
++
++	// Called when the vblank that Advance allowed did flip.
++	void Flipped(uint32_t limit, uint32_t refresh) {
++		m_credit = m_credit >= uint64_t {refresh} + limit ? 0 : m_credit - refresh;
++	}
++
++	// The limit, the refresh rate or the presentation timeline changed.
++	void Reset() { m_credit = 0; }
++
++	[[nodiscard]] uint64_t Credit() const { return m_credit; }
++
++private:
++	uint64_t m_credit = 0;
++};
++
++} // namespace Libs::VideoOut
++
++#endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_VBLANKFRAMELIMIT_H_
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 4298995..2af15a3 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -32,6 +32,7 @@
+ #include "graphics/host_gpu/renderer/renderContext.h"
+ #include "graphics/presentation/performanceOverlay.h"
+ #include "graphics/presentation/presenter.h"
++#include "graphics/presentation/vblankFrameLimit.h"
+ #include "graphics/presentation/window/lowLatency.h"
+ #include "graphics/host_gpu/renderer/passTrace.h"
+ #include "graphics/presentation/renderDoc.h"
+@@ -884,6 +885,12 @@ static Live::Switch g_present_abs_vblank("KYTY_PRESENT_ABS_VBLANK", Live::ParseD
+ // (each due time is the previous due time plus the interval) instead of restarting the interval at
+ // every present, which let timer overshoots accumulate (30 FPS limit measured 29.76 FPS, uneven gaps).
+ static Live::Switch g_frame_limit_pacing("ASTROHYBRID_FPS_PACING", Live::ParseDefaultOn);
++// ASTROHYBRID_FPS_VBLANK_PACING (live, default on; =0 off): where flips are presented only at the
++// virtual vblank (VSync on: Mailbox or FIFO), the paced limit is a pattern of vblanks
++// (vblankFrameLimit.h) instead of the due-time cadence, whose due tick fell a few ticks after the
++// vblank meant to flip (50 ms frames at a 30 FPS limit, 35-55 FPS limits running at 30). Immediate
++// presentation presents between vblanks and keeps the due-time cadence either way.
++static Live::Switch g_frame_limit_vblank_pacing("ASTROHYBRID_FPS_VBLANK_PACING", Live::ParseDefaultOn);
+ 
+ namespace {
+ 
+@@ -1063,6 +1070,9 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 	uint32_t abs_refresh = 0;
+ 	uint32_t previous_limit = FRAME_LIMIT_DISABLED;
+ 	uint64_t next_flip = 0;
++	// The limit at vblanks (VSync on): a vblank pattern instead of next_flip (vblankFrameLimit.h).
++	VblankFrameLimit vblank_limit;
++	bool             previous_by_vblank = false;
+ 
+ 	GameStep game_step;
+ 	const auto flip = [&](uint32_t limit) {
+@@ -1085,6 +1095,15 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 		UpdateGameStep(game_step, now, frequency, limit);
+ 		return true;
+ 	};
++	// A flip at a vblank where flips happen only at vblanks: the limit is a vblank pattern.
++	const auto flip_at_vblank = [&](uint32_t limit, uint32_t refresh) {
++		if (!vblank_limit.Advance(limit, refresh) || !m_flip_queue.Flip(0)) {
++			return false;
++		}
++		vblank_limit.Flipped(limit, refresh);
++		UpdateGameStep(game_step, Common::Timer::QueryPerformanceCounter(), frequency, limit);
++		return true;
++	};
+ 
+ 	uint32_t placement_count = 0; // placement samples (common/cpuPlacement.h), every 8th vblank
+ 	while (!token.stop_requested()) {
+@@ -1095,14 +1114,25 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 		if (choice != previous_limit) {
+ 			previous_limit = choice;
+ 			next_flip = 0;
++			vblank_limit.Reset();
+ 		}
+ 		const bool limit_enabled = choice != FRAME_LIMIT_DISABLED;
+ 		const auto limit = limit_enabled ? (choice == FRAME_LIMIT_CUSTOM
+ 		                                        ? g_custom_frame_limit.load(std::memory_order_relaxed)
+ 		                                        : FRAME_LIMITS[choice])
+ 		                                 : 0u;
+-		const bool absolute = g_present_abs_vblank.On() ||
+-		                      (limit_enabled && Config::GetPresentMode() == Config::PresentMode::Immediate);
++		const bool immediate = Config::GetPresentMode() == Config::PresentMode::Immediate;
++		const bool absolute  = g_present_abs_vblank.On() || (limit_enabled && immediate);
++		// Immediate on the absolute timeline also presents between vblanks (below) and keeps the due-time
++		// cadence; elsewhere a paced limit is a vblank pattern. A change of path restarts both.
++		const bool by_vblank = limit != 0 && !(absolute && immediate) && g_frame_limit_pacing.On() &&
++		                       g_frame_limit_vblank_pacing.On();
++		if (by_vblank != previous_by_vblank) {
++			previous_by_vblank = by_vblank;
++			next_flip          = 0;
++			vblank_limit.Reset();
++		}
++		const auto vblank_refresh = std::max(Config::GetVblankFrequency(), 1u);
+ 		bool       behind      = false; // a vblank deadline was missed: may present a blank frame
+ 		uint64_t   frame_begin = 0;
+ 		uint64_t   period      = 1;
+@@ -1194,7 +1224,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 		}
+ 
+ 		VblankBegin();
+-		bool presented = flip(limit);
++		bool presented = by_vblank ? flip_at_vblank(limit, vblank_refresh) : flip(limit);
+ 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
+ 			if (m_presenter.PresentLastFrame()) {
+ 				presented = true;
+diff --git a/tests/VblankFrameLimitTests.cpp b/tests/VblankFrameLimitTests.cpp
+new file mode 100644
+index 0000000..3b15c03
+--- /dev/null
++++ b/tests/VblankFrameLimitTests.cpp
+@@ -0,0 +1,137 @@
++// ASTROHYBRID_FPS_LIMIT at the virtual vblank (graphics/presentation/vblankFrameLimit.h): the vblank
++// pattern of each limit, its long-run rate, and the restart after a late frame.
++#include "graphics/presentation/vblankFrameLimit.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++namespace {
++
++using Libs::VideoOut::VblankFrameLimit;
++
++int g_failures = 0;
++
++void Check(bool value, const std::string& text) {
++	if (!value) {
++		std::fprintf(stderr, "FAILED: %s\n", text.c_str());
++		g_failures++;
++	}
++}
++
++// Runs `vblanks` vblanks with a flip ready at each vblank for which ready(i) holds; returns the vblank
++// indices that flipped.
++template <typename Ready>
++std::vector<uint32_t> Run(uint32_t limit, uint32_t refresh, uint32_t vblanks, Ready ready) {
++	VblankFrameLimit      pattern;
++	std::vector<uint32_t> flips;
++	for (uint32_t i = 0; i < vblanks; i++) {
++		if (pattern.Advance(limit, refresh) && ready(i)) {
++			pattern.Flipped(limit, refresh);
++			flips.push_back(i);
++		}
++	}
++	return flips;
++}
++
++std::vector<uint32_t> Gaps(const std::vector<uint32_t>& flips) {
++	std::vector<uint32_t> gaps;
++	for (size_t i = 1; i < flips.size(); i++) {
++		gaps.push_back(flips[i] - flips[i - 1]);
++	}
++	return gaps;
++}
++
++const auto kAlwaysReady = [](uint32_t) { return true; };
++
++void TestDivisorLimitsAreEvenPatterns() {
++	// 30 of 60: every second vblank, never a three-vblank gap (the 50 ms frame of the tick cadence).
++	auto gaps = Gaps(Run(30, 60, 6000, kAlwaysReady));
++	Check(gaps.size() == 2999, "30 of 60: 3000 flips in 6000 vblanks");
++	for (auto gap: gaps) {
++		Check(gap == 2, "30 of 60: every gap is two vblanks");
++	}
++	// 60 of 60 and anything above: every vblank.
++	for (const uint32_t limit: {60u, 90u, 120u, 240u}) {
++		gaps = Gaps(Run(limit, 60, 600, kAlwaysReady));
++		Check(gaps.size() == 599, "limit " + std::to_string(limit) + " of 60 flips at every vblank");
++		for (auto gap: gaps) {
++			Check(gap == 1, "limit " + std::to_string(limit) + " of 60: one-vblank gaps");
++		}
++	}
++	// 40 of 120 Hz guest vblanks: every third.
++	gaps = Gaps(Run(40, 120, 1200, kAlwaysReady));
++	for (auto gap: gaps) {
++		Check(gap == 3, "40 of 120: every third vblank");
++	}
++}
++
++void TestOtherLimitsKeepTheirRate() {
++	// 35..55 of 60 alternate one- and two-vblank gaps and reach the limit exactly over a second.
++	for (const uint32_t limit: {35u, 45u, 50u, 55u}) {
++		const auto flips = Run(limit, 60, 60 * 100, kAlwaysReady);
++		Check(flips.size() == limit * 100, "limit " + std::to_string(limit) + " of 60: exact count over 100 s");
++		for (auto gap: Gaps(flips)) {
++			Check(gap == 1 || gap == 2, "limit " + std::to_string(limit) + " of 60: gaps of one or two vblanks");
++		}
++	}
++	// 45 of 60 is three flips in every four vblanks, every time.
++	const auto flips = Run(45, 60, 400, kAlwaysReady);
++	for (size_t i = 3; i < flips.size(); i += 3) {
++		Check(flips[i] - flips[i - 3] == 4, "45 of 60: three flips per four vblanks");
++	}
++}
++
++void TestLateFrameRestartsWithoutBurst() {
++	// 30 of 60, the frame due at vblank 11 is ready only at vblank 12: it flips there, and the next one
++	// follows two vblanks later, not at vblank 13.
++	const auto flips = Run(30, 60, 40, [](uint32_t i) { return i != 11; });
++	bool found = false;
++	for (size_t i = 0; i + 1 < flips.size(); i++) {
++		if (flips[i] == 12) {
++			found = true;
++			Check(flips[i + 1] == 14, "30 of 60: after the late flip at 12 the next is at 14");
++		}
++		Check(flips[i + 1] - flips[i] >= 2, "30 of 60: no catch-up burst after a late frame");
++	}
++	Check(found, "30 of 60: the late frame flips at the next vblank");
++
++	// A game slower than the limit (one frame every 5 vblanks) flips as soon as each frame is ready.
++	const auto slow = Run(30, 60, 100, [](uint32_t i) { return i % 5 == 0; });
++	for (auto gap: Gaps(slow)) {
++		Check(gap == 5, "slower game: each frame flips when it is ready");
++	}
++
++	// Credit never piles up beyond one slot, whatever the number of vblanks without a ready flip.
++	VblankFrameLimit pattern;
++	for (int i = 0; i < 1000; i++) {
++		(void)pattern.Advance(45, 60);
++	}
++	Check(pattern.Credit() == 60 + 45, "credit capped at one slot");
++	pattern.Flipped(45, 60);
++	Check(pattern.Credit() == 0, "a flip after the cap restarts the pattern");
++}
++
++void TestReset() {
++	VblankFrameLimit pattern;
++	Check(!pattern.Advance(30, 60), "30 of 60: first vblank waits");
++	pattern.Reset();
++	Check(!pattern.Advance(30, 60), "after Reset the pattern starts again");
++	Check(pattern.Advance(30, 60), "30 of 60: second vblank flips");
++}
++
++} // namespace
++
++int main() {
++	TestDivisorLimitsAreEvenPatterns();
++	TestOtherLimitsKeepTheirRate();
++	TestLateFrameRestartsWithoutBurst();
++	TestReset();
++	if (g_failures != 0) {
++		std::printf("VblankFrameLimitTests: %d checks failed\n", g_failures);
++		return 1;
++	}
++	std::puts("Vblank frame limit: patterns, rates, late-frame restart and reset passed");
++	return 0;
++}
+-- 
+2.56.1.windows.2
+
