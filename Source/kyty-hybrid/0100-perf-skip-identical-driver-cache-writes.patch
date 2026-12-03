@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AstroHybrid contributors <noreply@localhost>
+Date: Thu, 03 Dec 2026 04:25:59 -0800
+Subject: [PATCH] perf(pipeline-cache): skip byte-identical driver cache writes
+
+A Vulkan cache snapshot may match the existing file even after the driver
+creates new pipeline handles. Check its complete size, driver signature
+and stored payload hash, then compare every payload byte in bounded chunks.
+Count an exact match as a successful save and flush the sealed known list.
+
+Open with the existing cache reader's sharing semantics and keep the
+write and recovery path for changed, incomplete and unreadable files.
+
+---
+ src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp | 48 ++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index e6a21a2..917772b 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -218,6 +218,44 @@
+ 	Log::WriteToConsoleAndLog(message);
+ }
+ 
++// Compare the opened file with this snapshot. Its stored hash cheaply rejects changed snapshots,
++// but only the complete byte comparison can prove equality (including after on-disk corruption).
++bool DriverCacheFileMatches(const std::filesystem::path& path, std::string_view prefix,
++                            std::span<const uint8_t> payload) {
++	constexpr size_t CompareBufferSize = 64 * 1024;
++	if (prefix.empty() || prefix.size() > CompareBufferSize) {
++		return false;
++	}
++	std::error_code error;
++	if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, error))) {
++		return false;
++	}
++	// The regular cache reader shares deletion on Windows, allowing an atomic replacement
++	// even while another process compares its snapshot against the previously opened file.
++	Common::File file(path, Common::File::Mode::Read);
++	const auto file_size = prefix.size() + payload.size();
++	if (file.IsInvalid() || file.Size() != file_size) {
++		return false;
++	}
++	std::array<char, CompareBufferSize> buffer;
++	const auto matches = [&](const void* data, size_t size) {
++		uint32_t bytes_read = 0;
++		file.Read(buffer.data(), static_cast<uint32_t>(size), &bytes_read);
++		return bytes_read == size && std::memcmp(buffer.data(), data, size) == 0;
++	};
++	if (!matches(prefix.data(), prefix.size())) {
++		return false;
++	}
++	while (!payload.empty()) {
++		const auto size = std::min(payload.size(), buffer.size());
++		if (!matches(payload.data(), size)) {
++			return false;
++		}
++		payload = payload.subspan(size);
++	}
++	return file.Size() == file_size;
++}
++
+ // Cache file layout: DriverCacheSignature text, XXH3-64 of the payload, payload
+ // (vkGetPipelineCacheData output). Fills `payload` and returns true only for a complete,
+ // matching file within MaxDriverCacheFileSize.
+@@ -6174,6 +6212,16 @@
+ 		                 payload.size(), MaxDriverCacheFileSize);
+ 		return DriverCacheSaver::WriteOversized;
+ 	}
++	if (DriverCacheFileMatches(m_driver_cache_path, prefix, payload)) {
++		if (m_known != nullptr) m_known->Flush();
++		const auto complete = CompileClockNs();
++		PipelineCacheLog("Vulkan pipeline cache: unchanged {} bytes at {} ({}, serialize {:.1f} ms, "
++		                 "compare {:.1f} ms)",
++		                 payload.size(), Common::PathToString(m_driver_cache_path), kind,
++		                 static_cast<double>(serialized - begin) / 1.0e6,
++		                 static_cast<double>(complete - serialized) / 1.0e6);
++		return payload.size();
++	}
+ 	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
+ 		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
+ 		return 0;
